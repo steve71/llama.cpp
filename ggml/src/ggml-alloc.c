@@ -431,6 +431,15 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
         return NULL;
     }
 
+    // GGML_COMPUTE_BUFFER_ROUND_MIB=N: compute buffers are allocated in multiples of N MiB, so that a graph that needs a
+    // little more later (a context re-reserved for new outputs) fits the buffer it has instead of freeing it and
+    // allocating a larger one, which can fail on a nearly full device even when the total free memory would do
+    static size_t round_bytes = (size_t) -1;
+    if (round_bytes == (size_t) -1) {
+        const char * e = getenv("GGML_COMPUTE_BUFFER_ROUND_MIB");
+        round_bytes = e != NULL && atoi(e) > 0 ? (size_t) atoi(e) << 20 : 0;
+    }
+
     for (int n = 0; n < GGML_VBUFFER_MAX_CHUNKS; n++) {
         size_t chunk_size = n < talloc->n_chunks ? talloc->chunks[n]->max_size : 0;
         if (min_sizes != NULL && min_sizes[n] > chunk_size) {
@@ -438,6 +447,10 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
         }
         if (n >= talloc->n_chunks && chunk_size == 0) {
             break;
+        }
+        if (usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE && round_bytes > 0 && chunk_size > 0) {
+            const size_t rounded = (chunk_size + round_bytes - 1) / round_bytes * round_bytes;
+            chunk_size = rounded <= ggml_backend_buft_get_max_size(buft) ? rounded : chunk_size;
         }
         buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
         if (buf->chunks[n] == NULL) {
