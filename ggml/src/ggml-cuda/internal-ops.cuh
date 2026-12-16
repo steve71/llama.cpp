@@ -17,6 +17,7 @@ struct ggml_cuda_internal_async {
     cudaStream_t streams[5] = {};
     cudaEvent_t  event      = nullptr;
     cudaEvent_t  event_call = nullptr; // the arguments of the last host call are in host memory
+    bool         synced[5]  = {}; // the stream waited for the main stream after its last node
 
     std::vector<const ggml_tensor *> fills; // copies that did not join yet, in turn on the first streams
     std::vector<const ggml_tensor *> books; // book ops that did not join yet, on the stream after them
