@@ -262,7 +262,6 @@ static constexpr __host__ __device__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_co
 // ---------------------------------------------------------------------------------------------
 
     if (type == GGML_TYPE_MXFP4   && J > 5) { return ggml_cuda_mmvq_config(); }
-    if (type == GGML_TYPE_NVFP4   && J > 5) { return ggml_cuda_mmvq_config(); }
 
     return ggml_cuda_mmvq_get_config_rdna4(type, J, k_mode);
 }
