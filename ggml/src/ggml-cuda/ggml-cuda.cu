@@ -2657,6 +2657,66 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+static void ggml_cuda_q8_1_share_end(ggml_backend_cuda_context & ctx) {
+    ctx.q8_1_share_src1   = nullptr;
+    ctx.q8_1_share_last   = -1;
+    ctx.q8_1_share_filled = false;
+    ctx.q8_1_share_buf.reset();
+}
+
+static bool ggml_cuda_q8_1_share_candidate(const ggml_tensor * node) {
+    if (node->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    const ggml_tensor * src0 = node->src[0];
+    const ggml_tensor * src1 = node->src[1];
+    return ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE &&
+        src1->ne[2] == 1 && src1->ne[3] == 1;
+}
+
+static bool ggml_cuda_tensor_writes_into(const ggml_tensor * node, const ggml_tensor * t) {
+    const char * a0 = (const char *) node->data;
+    const char * a1 = a0 + ggml_nbytes(node);
+    const char * b0 = (const char *) t->data;
+    const char * b1 = b0 + ggml_nbytes(t);
+    return a0 < b1 && b0 < a1;
+}
+
+// at node i: drop a shared q8_1 copy whose last reader has run, and if the MUL_MAT at i is followed by other
+// MUL_MAT that read the same src1 before anything writes to it, let them share one q8_1 copy of it:
+// mul_mat_vec_q quantizes src1 once (ggml_cuda_mul_mat_vec_q) instead of once per node
+static void ggml_cuda_q8_1_share_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, bool concurrent) {
+    if (ctx.q8_1_share_src1 != nullptr && i > ctx.q8_1_share_last) {
+        ggml_cuda_q8_1_share_end(ctx);
+    }
+    if (ctx.q8_1_share_src1 != nullptr || concurrent) {
+        return; // the streams of concurrent events would race on the copy
+    }
+    static const bool disabled = getenv("GGML_CUDA_NO_Q8_1_SHARE") != nullptr;
+    const ggml_tensor * node = cgraph->nodes[i];
+    if (disabled || !ggml_cuda_q8_1_share_candidate(node)) {
+        return;
+    }
+    const ggml_tensor * src1 = node->src[1];
+    int last = -1;
+    constexpr int max_scan = 64;
+    for (int j = i + 1; j < cgraph->n_nodes && j <= i + max_scan; ++j) {
+        const ggml_tensor * nj = cgraph->nodes[j];
+        if (ggml_cuda_q8_1_share_candidate(nj) && nj->src[1] == src1) {
+            last = j;
+            continue;
+        }
+        if (!ggml_cuda_is_view_or_noop(nj) && ggml_cuda_tensor_writes_into(nj, src1)) {
+            break;
+        }
+    }
+    if (last > i) {
+        ctx.q8_1_share_src1   = src1;
+        ctx.q8_1_share_last   = last;
+        ctx.q8_1_share_filled = false;
+    }
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -2815,6 +2875,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
+                ggml_cuda_q8_1_share_begin(*cuda_ctx, cgraph, i, should_launch_concurrent_events);
+
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 // only the first node of a fused group can join
@@ -2860,6 +2922,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                }
             }
 
+            ggml_cuda_q8_1_share_end(*cuda_ctx);
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
         }
 

@@ -194,6 +194,13 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    // a q8_1 copy of a MUL_MAT src1 that the mul_mat_vec_q of several nodes of the graph read
+    // (e.g. Q, K, V and the gate of an attention layer), set by ggml_cuda_q8_1_share_begin
+    const ggml_tensor * q8_1_share_src1   = nullptr; // the shared src1, null if none
+    int                 q8_1_share_last   = -1;      // the index of the last node that reads it
+    bool                q8_1_share_filled = false;   // the copy has been made
+    std::unique_ptr<ggml_cuda_pool_alloc<char>> q8_1_share_buf;
+
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 
