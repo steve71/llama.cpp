@@ -1138,6 +1138,7 @@ struct test_l2_clip : public test_case {
     const bool  with_w;
     const bool  with_f;
     const float thr;
+    const bool  with_rot; // a Hadamard MUL_MAT of the result (GGML_HINT_SRC0_IS_HADAMARD), as in the Inkling 2 KV rotation
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -1147,11 +1148,12 @@ struct test_l2_clip : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR4(ne, with_w, with_f, thr);
+        return VARS_TO_STR5(ne, with_w, with_f, thr, with_rot);
     }
 
-    test_l2_clip(std::array<int64_t, 4> ne = {128, 24, 3, 1}, bool with_w = true, bool with_f = false, float thr = 22.6f)
-        : ne(ne), with_w(with_w), with_f(with_f), thr(thr) {}
+    test_l2_clip(std::array<int64_t, 4> ne = {128, 24, 3, 1}, bool with_w = true, bool with_f = false, float thr = 22.6f,
+            bool with_rot = false)
+        : ne(ne), with_w(with_w), with_f(with_f), thr(thr), with_rot(with_rot) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
@@ -1168,6 +1170,12 @@ struct test_l2_clip : public test_case {
             ggml_set_name(f, "f");
             cur = ggml_mul(ctx, cur, f);
         }
+        if (with_rot) {
+            ggml_tensor * h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], ne[0]);
+            ggml_set_name(h, "h");
+            cur = ggml_mul_mat(ctx, h, ggml_reshape_2d(ctx, cur, ne[0], ggml_nelements(cur)/ne[0]));
+            ggml_mul_mat_set_hint(cur, GGML_HINT_SRC0_IS_HADAMARD);
+        }
         ggml_set_name(cur, "out");
         return cur;
     }
@@ -1175,6 +1183,18 @@ struct test_l2_clip : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         // rows with norms both below and above the threshold
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "h") == 0) {
+                // the normalized Sylvester Hadamard matrix
+                const int64_t n = t->ne[0];
+                std::vector<float> data(n*n);
+                for (int64_t r = 0; r < n; r++) {
+                    for (int64_t c = 0; c < n; c++) {
+                        data[r*n + c] = (__builtin_popcountll(r & c) % 2 == 0 ? 1.0f : -1.0f) / sqrtf((float) n);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+                continue;
+            }
             init_tensor_uniform(t, -4.0f, 4.0f);
         }
     }
@@ -4075,6 +4095,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         for (bool with_f : { false, true }) {
             for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{ {128, 24, 1, 1}, {128, 4, 7, 1}, {16, 24, 3, 1}, {1500, 2, 3, 2} }) {
                 test_cases.emplace_back(new test_l2_clip(ne, with_w, with_f, ne[0] == 16 ? 8.0f : 22.6f));
+            }
+            // with the Hadamard rotation after it, of the head sizes the fusion handles and one it does not
+            for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{ {128, 24, 1, 1}, {128, 8, 3, 1}, {64, 6, 2, 1}, {256, 3, 1, 1}, {16, 24, 3, 1} }) {
+                test_cases.emplace_back(new test_l2_clip(ne, with_w, with_f, ne[0] == 16 ? 8.0f : 22.6f, true));
             }
         }
     }

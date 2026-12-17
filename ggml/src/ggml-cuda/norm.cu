@@ -518,6 +518,110 @@ static __global__ void l2_clip_f32(
     }
 }
 
+// l2_clip_f32 with block_size == warp size and ncols == N, followed by the FWHT of fwht_cuda<N> on each row: a lane keeps
+// the columns lane + i*warp_size, the layout of fwht_cuda, and the same operations in the same order give the same result
+template <int N, bool has_w, bool has_f>
+static __global__ void l2_clip_fwht_f32(
+        const float * x, const float * w, const float * f, float * dst, float * rot, const int nchannels, const int nsamples,
+        const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample,
+        const int64_t w_stride_row, const int64_t w_stride_channel, const int64_t w_stride_sample,
+        const int64_t f_stride_channel, const int64_t f_stride_sample, const float eps, const float scale, const float bias,
+        const float rot_scale) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int el_w      = N / warp_size > 0 ? N / warp_size : 1;
+    if constexpr (N % warp_size != 0) {
+        return; // the host does not launch this shape (ggml_cuda_op_l2_clip_fwht)
+    }
+
+    ggml_cuda_pdl_lc();
+    const int nrows = gridDim.x;
+    const int row   = blockIdx.x;
+    const int lane  = threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+
+    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
+        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
+            const float * xc   = x   + sample*stride_sample + channel*stride_channel + row*stride_row;
+            const float * wc   = has_w ? w + sample*w_stride_sample + channel*w_stride_channel + row*w_stride_row : nullptr;
+            const int64_t orow = ((int64_t) (sample*nchannels + channel)*nrows + row)*N;
+
+            float xi[el_w];
+            float tmp = 0.0f;
+#pragma unroll
+            for (int i = 0; i < el_w; ++i) {
+                const int col = lane + i*warp_size;
+                xi[i] = has_w ? xc[col]*wc[col] : xc[col];
+                tmp += xi[i] * xi[i];
+            }
+
+            tmp = warp_reduce_sum<warp_size>(tmp);
+
+            const float l2 = rsqrtf(fmaxf(tmp, eps * eps));
+            const float fc = has_f ? f[sample*f_stride_sample + channel*f_stride_channel] : 1.0f;
+
+            float reg[el_w];
+#pragma unroll
+            for (int i = 0; i < el_w; ++i) {
+                const float yi = scale*(l2*xi[i]) + bias;
+                const float di = has_f ? yi*fc : yi;
+                dst[orow + lane + i*warp_size] = di;
+                reg[i] = di * rot_scale;
+            }
+
+#pragma unroll
+            for (int h = 1; h < warp_size; h *= 2) {
+#pragma unroll
+                for (int j = 0; j < el_w; j++) {
+                    const float val  = reg[j];
+                    const float val2 = ggml_cuda_shfl_xor(val, h, warp_size);
+                    reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
+                }
+            }
+#pragma unroll
+            for (int h = warp_size; h < N; h *= 2) {
+                const int step = h / warp_size;
+#pragma unroll
+                for (int j = 0; j < el_w; j += 2 * step) {
+#pragma unroll
+                    for (int k = 0; k < step; k++) {
+                        const float a = reg[j + k];
+                        const float b = reg[j + k + step];
+                        reg[j + k]        = a + b;
+                        reg[j + k + step] = a - b;
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int i = 0; i < el_w; ++i) {
+                rot[orow + lane + i*warp_size] = reg[i];
+            }
+        }
+    }
+}
+
+template <int N>
+static void l2_clip_fwht_f32_cuda(bool has_w, bool has_f, const dim3 & blocks_num, cudaStream_t stream,
+        const float * x, const float * w, const float * f, float * dst, float * rot, const int nchannels, const int nsamples,
+        const int64_t s01, const int64_t s02, const int64_t s03, const int64_t ws1, const int64_t ws2, const int64_t ws3,
+        const int64_t fs2, const int64_t fs3, const float eps, const float s, const float b, const float rs) {
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    const ggml_cuda_kernel_launch_params params(blocks_num, dim3(warp_size, 1, 1), 0, stream);
+#define L2_CLIP_FWHT_LAUNCH(HW, HF) ggml_cuda_kernel_launch(l2_clip_fwht_f32<N, HW, HF>, params, x, w, f, dst, rot, nchannels, nsamples, \
+        s01, s02, s03, ws1, ws2, ws3, fs2, fs3, eps, s, b, rs)
+    if (has_w && has_f) {
+        L2_CLIP_FWHT_LAUNCH(true, true);
+    } else if (has_w) {
+        L2_CLIP_FWHT_LAUNCH(true, false);
+    } else if (has_f) {
+        L2_CLIP_FWHT_LAUNCH(false, true);
+    } else {
+        L2_CLIP_FWHT_LAUNCH(false, false);
+    }
+#undef L2_CLIP_FWHT_LAUNCH
+}
+
 template <bool do_multiply = false, bool do_add = false>
 static void norm_f32_cuda(const float * x,
                           float *       dst,
@@ -842,6 +946,57 @@ void ggml_cuda_op_l2_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x
         l2_clip_f32_cuda<false, true >(x_d, w_d, f_d, d_d, ne00, ne01, ne02, ne03, s01, s02, s03, ws1, ws2, ws3, fs2, fs3, eps, s, b, stream);
     } else {
         l2_clip_f32_cuda<false, false>(x_d, w_d, f_d, d_d, ne00, ne01, ne02, ne03, s01, s02, s03, ws1, ws2, ws3, fs2, fs3, eps, s, b, stream);
+    }
+}
+
+bool ggml_cuda_op_l2_clip_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * l2_norm,
+        const ggml_tensor * scale, const ggml_tensor * f, ggml_tensor * dst, ggml_tensor * rot) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float));
+    GGML_ASSERT(ggml_is_contiguous(dst) && ggml_are_same_shape(x, dst));
+
+    GGML_TENSOR_LOCALS(int64_t, ne0, x, ne);
+    GGML_TENSOR_LOCALS(size_t,  nb0, x, nb);
+
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    if (rot->type != GGML_TYPE_F32 || !ggml_is_contiguous(rot) || ggml_nelements(rot) != ggml_nelements(dst) ||
+        rot->ne[0] != ne00 || ne00 % warp_size != 0) {
+        return false;
+    }
+
+    auto bcast_stride = [](const ggml_tensor * t, int dim) -> int64_t {
+        return t->ne[dim] == 1 ? 0 : (int64_t) (t->nb[dim]/sizeof(float));
+    };
+
+    const int64_t ws1 = w ? bcast_stride(w, 1) : 0;
+    const int64_t ws2 = w ? bcast_stride(w, 2) : 0;
+    const int64_t ws3 = w ? bcast_stride(w, 3) : 0;
+    const int64_t fs2 = f ? bcast_stride(f, 2) : 0;
+    const int64_t fs3 = f ? bcast_stride(f, 3) : 0;
+
+    const float * x_d = (const float *) x->data;
+    const float * w_d = w ? (const float *) w->data : nullptr;
+    const float * f_d = f ? (const float *) f->data : nullptr;
+    float       * d_d = (float *) dst->data;
+    float       * r_d = (float *) rot->data;
+
+    const float eps = ggml_get_op_params_f32(l2_norm, 0);
+    const float s   = ggml_get_op_params_f32(scale, 0);
+    const float b   = ggml_get_op_params_f32(scale, 1);
+    const float rs  = 1 / sqrtf(ne00); // the scale of ggml_cuda_op_fwht
+
+    const int64_t s01 = nb01/sizeof(float);
+    const int64_t s02 = nb02/sizeof(float);
+    const int64_t s03 = nb03/sizeof(float);
+
+    const dim3 blocks_num(ne01, MIN(ne02, UINT16_MAX), MIN(ne03, UINT16_MAX));
+    cudaStream_t stream = ctx.stream();
+
+    switch (ne00) {
+        case 32: l2_clip_fwht_f32_cuda<32>(w, f, blocks_num, stream, x_d, w_d, f_d, d_d, r_d, ne02, ne03, s01, s02, s03, ws1, ws2, ws3, fs2, fs3, eps, s, b, rs); return true;
+        case 64: l2_clip_fwht_f32_cuda<64>(w, f, blocks_num, stream, x_d, w_d, f_d, d_d, r_d, ne02, ne03, s01, s02, s03, ws1, ws2, ws3, fs2, fs3, eps, s, b, rs); return true;
+        case 128: l2_clip_fwht_f32_cuda<128>(w, f, blocks_num, stream, x_d, w_d, f_d, d_d, r_d, ne02, ne03, s01, s02, s03, ws1, ws2, ws3, fs2, fs3, eps, s, b, rs); return true;
+        case 256: l2_clip_fwht_f32_cuda<256>(w, f, blocks_num, stream, x_d, w_d, f_d, d_d, r_d, ne02, ne03, s01, s02, s03, ws1, ws2, ws3, fs2, fs3, eps, s, b, rs); return true;
+        default: return false;
     }
 }
 

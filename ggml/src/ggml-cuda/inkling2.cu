@@ -4,6 +4,7 @@
 #include "common-math.cuh"
 #include "inkling2.cuh"
 #include "fusion.cuh"
+#include "fwht.cuh"
 #include "norm.cuh"
 
 #include <initializer_list>
@@ -566,7 +567,12 @@ static bool ggml_cuda_can_bcast_to(const ggml_tensor * src, const ggml_tensor * 
     return true;
 }
 
-// [MUL by a per-column weight] -> L2_NORM -> SCALE [-> MUL by a per-channel/sample factor]
+static bool ggml_cuda_fusion_l2_clip_fwht_disabled() {
+    static const bool disabled = getenv("GGML_CUDA_NO_L2_CLIP_FWHT") != nullptr;
+    return disabled;
+}
+
+// [MUL by a per-column weight] -> L2_NORM -> SCALE [-> MUL by a per-channel/sample factor] [-> views -> FWHT MUL_MAT]
 static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     const ggml_tensor * node  = cgraph->nodes[i];
     const bool          has_w = node->op == GGML_OP_MUL;
@@ -621,6 +627,29 @@ static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml
         if ((!x_in_place && ggml_cuda_tensors_overlap(x, dst)) || (w && ggml_cuda_tensors_overlap(w, dst)) ||
             (f && ggml_cuda_tensors_overlap(f, dst))) {
             continue;
+        }
+
+        // a FWHT of the result right after it (views in between) is done by the same kernel
+        int j = i + n;
+        while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            ++j;
+        }
+        if (j < cgraph->n_nodes && !ggml_cuda_fusion_l2_clip_fwht_disabled()) {
+            ggml_tensor * mm = cgraph->nodes[j];
+            const ggml_tensor * b = mm->op == GGML_OP_MUL_MAT ? mm->src[1] : nullptr;
+            while (b && b != dst && ggml_cuda_is_view_or_noop(b) && b->src[0] && b->data == b->src[0]->data) {
+                b = b->src[0];
+            }
+            // a lane reads its columns of a row before it writes them, so mm may be dst or x itself (the allocator reuses
+            // the buffer of a tensor that is not read later), but must not overlap them otherwise
+            const bool mm_is_dst = mm->data == dst->data;
+            const bool mm_is_x   = mm->data == x->data && ggml_is_contiguous(x);
+            if (b == dst && ggml_cuda_op_mul_mat_use_fwht(mm) && mm->src[1]->type == GGML_TYPE_F32 && mm->ne[0] == dst->ne[0] &&
+                (mm_is_dst || !ggml_cuda_tensors_overlap(mm, dst)) && (mm_is_x || !ggml_cuda_tensors_overlap(mm, x)) &&
+                (!w || !ggml_cuda_tensors_overlap(mm, w)) && (!f || !ggml_cuda_tensors_overlap(mm, f)) &&
+                ggml_cuda_op_l2_clip_fwht(*cuda_ctx, x, w, l2, sc, f, dst, mm)) {
+                return j - i;
+            }
         }
 
         ggml_cuda_op_l2_clip(*cuda_ctx, x, w, l2, sc, f, dst);
