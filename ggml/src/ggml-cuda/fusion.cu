@@ -2608,6 +2608,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 2;
     }
 
+    if (node->op == GGML_OP_MUL_MAT) {
+        if (int n = ggml_cuda_try_fuse_mmvq_multi(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
     return 0;
 }
 
@@ -2626,6 +2632,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     };
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_gather_mmvq_multi(cgraph);
     ggml_cuda_keep_fwht_inputs(cgraph, params);
     ggml_cuda_keep_depth_mix_inputs(cgraph, params);
     for (int i = 0; i < cgraph->n_nodes; ++i) {

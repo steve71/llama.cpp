@@ -772,7 +772,7 @@ template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, 
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, void * dst_ptr,
-        const ggml_type type_dst, const uint32_t ncols_x, const uint32_t nrows_dst, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
+        const ggml_type type_dst, const uint32_t ncols_x, const uint32_t nrows_dst_arg, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
         uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
@@ -798,12 +798,26 @@ static __global__ void mul_mat_vec_q(
     constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
 
     const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
-    const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
+    // several MUL_MAT in one launch (one channel and sample each): grid row y > 0 is another weight and dst
+    const bool multi = fusion.multi_n > 0;
+    const uint32_t channel_dst = shared_expert || multi ? 0 : blockIdx.y;
     if (shared_expert) {
         vx = fusion.shared_up;
         dst = fusion.shared_dst;
         stride_col_dst = fusion.shared_stride_col_dst;
     }
+    if (multi) {
+        if (blockIdx.y > 0) {
+            vx             = fusion.multi_x[blockIdx.y - 1];
+            dst            = fusion.multi_dst[blockIdx.y - 1];
+            stride_col_dst = fusion.multi_stride_col_dst[blockIdx.y - 1];
+        }
+        if (uint32_t(row0) >= fusion.multi_nrows[blockIdx.y]) {
+            return; // the grid covers the most rows of all
+        }
+    }
+    // the rows of this dst: with multi_n, of the weight of this grid row
+    const uint32_t nrows_dst = multi ? fusion.multi_nrows[blockIdx.y] : nrows_dst_arg;
 
     uint32_t channel_x;
     uint32_t channel_y;
@@ -1729,7 +1743,28 @@ void ggml_cuda_mul_mat_vec_q(
 
     ggml_cuda_mm_fusion_args_device fusion_local{};
 
-    if (fusion) {
+    // the rows of the grid: of the most rows of all with fusion->multi_n
+    int64_t nrows_grid = ne01;
+    if (fusion && fusion->multi_n > 0) {
+        GGML_ASSERT(!ids && fusion->multi_n <= GGML_CUDA_MMVQ_MULTI_MAX);
+        GGML_ASSERT(!fusion->x_bias && !fusion->gate && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale && !fusion->shared_up);
+        GGML_ASSERT(ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && ggml_is_matrix(src0) && ggml_is_contiguous(src0));
+        fusion_local.multi_n        = fusion->multi_n;
+        fusion_local.multi_nrows[0] = ne01;
+        for (int m = 0; m < fusion->multi_n; ++m) {
+            const ggml_tensor * x = fusion->multi_src0[m];
+            const ggml_tensor * d = fusion->multi_dst[m];
+            GGML_ASSERT(x->type == src0->type && x->ne[0] == ne00 && x->nb[1] == nb01 && ggml_is_matrix(x) && ggml_is_contiguous(x));
+            GGML_ASSERT(d->type == GGML_TYPE_F32 && ggml_is_contiguous(d) && d->ne[0] == x->ne[1] && d->ne[1] == ne1 && d->ne[2] == 1 && d->ne[3] == 1);
+            fusion_local.multi_x[m]              = x->data;
+            fusion_local.multi_dst[m]            = (float *) d->data;
+            fusion_local.multi_stride_col_dst[m] = d->nb[1] / ts_dst;
+            fusion_local.multi_nrows[m + 1]      = x->ne[1];
+            nrows_grid = std::max<int64_t>(nrows_grid, x->ne[1]);
+        }
+    }
+
+    if (fusion && fusion->multi_n == 0) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
         GGML_ASSERT(  ids || dst->ne[1] == 1);
@@ -1852,8 +1887,8 @@ void ggml_cuda_mul_mat_vec_q(
 
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
-        ne01,              ncols_dst,     ne0, s01, stride_col_y,     stride_col_dst,
-        ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+        nrows_grid,        ncols_dst,     ne0, s01, stride_col_y,     stride_col_dst,
+        ne02, nchannels_y, nchannels_dst + fusion_local.multi_n, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
 }
 

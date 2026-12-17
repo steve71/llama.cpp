@@ -1395,6 +1395,62 @@ struct test_rms_norm_mul_mat : public test_case {
     }
 };
 
+// n MUL_MAT of weights with different row counts by one src1, with other nodes between them (the K, V, Q ... of a
+// layer): the CUDA backend can move them together and do them in one MMVQ launch
+struct test_mul_mat_siblings : public test_case {
+    const ggml_type type_a;
+    const int64_t   k;
+    const int64_t   n; // src1 columns
+    const int       n_mm;
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SIBLINGS";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_a, k, n, n_mm);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_siblings(ggml_type type_a = GGML_TYPE_Q8_0, int64_t k = 256, int64_t n = 1, int n_mm = 5)
+        : type_a(type_a), k(k), n(n), n_mm(n_mm) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(x, "x");
+        ggml_tensor * b = ggml_scale(ctx, x, 0.5f); // computed, as the norm before Q, K, V
+        ggml_set_name(b, "b");
+        static const int64_t rows[] = { 64, 128, 32, 192, 96, 64 };
+        ggml_tensor * out = nullptr;
+        for (int m = 0; m < n_mm; ++m) {
+            ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, rows[m]);
+            ggml_set_name(a, ("a" + std::to_string(m)).c_str());
+            ggml_tensor * y = ggml_mul_mat(ctx, a, b);
+            ggml_set_name(y, ("y" + std::to_string(m)).c_str());
+            // a node that reads the result before the next MUL_MAT
+            ggml_tensor * z = ggml_scale(ctx, y, 2.0f);
+            ggml_set_name(z, m == n_mm - 1 ? "out" : ("z" + std::to_string(m)).c_str());
+            verify.push_back(y);
+            verify.push_back(z);
+            if (gf && m < n_mm - 1) {
+                ggml_build_forward_expand(gf, z);
+            }
+            out = z;
+        }
+        return out;
+    }
+};
+
 // two SET_ROWS into two caches one after the other, as the K and V cache writes of a layer
 struct test_set_rows_pair : public test_case {
     const ggml_type type_dst;
@@ -5129,6 +5185,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
 
+    for (ggml_type type_a : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K }) {
+        for (int64_t n : { 1, 2, 4, 8, 9 }) {
+            for (int n_mm : { 2, 5, 6 }) {
+                test_cases.emplace_back(new test_mul_mat_siblings(type_a, 256, n, n_mm));
+            }
+        }
+        test_cases.emplace_back(new test_mul_mat_siblings(type_a, 2304, 1, 5));
+    }
     for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K }) {
         for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{ {2304, 1, 1, 1}, {2304, 2, 1, 1}, {2304, 5, 1, 1}, {256, 3, 1, 1}, {4096, 1, 1, 1}, {64, 2, 1, 1} }) {
             if (ne[0] % ggml_blck_size(type_a) != 0) {

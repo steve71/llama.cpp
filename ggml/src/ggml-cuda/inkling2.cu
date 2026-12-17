@@ -9,6 +9,7 @@
 
 #include <initializer_list>
 #include "set-rows.cuh"
+#include "mmf.cuh"
 
 // the fused kernels keep the operation order of the unfused graph where it is cheap to do so,
 // __fmul_rn/__fadd_rn stop the compiler from contracting a separate MUL and ADD into one FMA
@@ -624,6 +625,126 @@ static int ggml_cuda_fwht_after(const ggml_cgraph * cgraph, int end, const ggml_
     return j;
 }
 
+static const ggml_tensor * ggml_cuda_view_root(const ggml_tensor * t);
+
+static bool ggml_cuda_fusion_mmvq_multi_disabled() {
+    static const bool disabled = getenv("GGML_CUDA_NO_MMVQ_MULTI") != nullptr;
+    return disabled;
+}
+
+// a MUL_MAT of a weight matrix (a leaf) by an F32 src1 that the MMVQ of several MUL_MAT can share, without the checks
+// that depend on the batch size (graph_optimize must give the same node order for every ubatch size)
+static bool ggml_cuda_mmvq_multi_candidate(const ggml_tensor * node) {
+    if (node->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    const ggml_tensor * src0 = node->src[0];
+    const ggml_tensor * src1 = node->src[1];
+    return ggml_is_quantized(src0->type) && src0->op == GGML_OP_NONE && ggml_is_matrix(src0) && ggml_is_contiguous(src0) &&
+        src1->type == GGML_TYPE_F32 && src1->ne[2] == 1 && src1->ne[3] == 1 && node->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(node) && !ggml_cuda_op_mul_mat_use_fwht(node) && ggml_get_src_scale(node, 0) == nullptr &&
+        (src0->buffer == nullptr || ggml_backend_buffer_get_usage(src0->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+}
+
+static bool ggml_cuda_mmvq_multi_siblings(const ggml_tensor * a, const ggml_tensor * b) {
+    return b->src[1] == a->src[1] && b->src[0]->type == a->src[0]->type && b->src[0]->ne[0] == a->src[0]->ne[0] &&
+        b->src[0]->nb[1] == a->src[0]->nb[1];
+}
+
+// graph_optimize: move the MUL_MAT that can share one MMVQ launch with an earlier one (ggml_cuda_try_fuse_mmvq_multi) to
+// right after it. they only read a weight and src1, which is ready there, so the order stays valid
+static void ggml_cuda_gather_mmvq_multi(ggml_cgraph * cgraph) {
+    if (ggml_cuda_fusion_mmvq_multi_disabled()) {
+        return;
+    }
+    constexpr int max_scan = 512;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (!ggml_cuda_mmvq_multi_candidate(node)) {
+            continue;
+        }
+        const ggml_tensor * root1 = ggml_cuda_view_root(node->src[1]);
+        std::vector<int> sib;
+        for (int j = i + 1; j < cgraph->n_nodes && j <= i + max_scan && (int) sib.size() < GGML_CUDA_MMVQ_MULTI_MAX; ++j) {
+            const ggml_tensor * nj = cgraph->nodes[j];
+            if (ggml_cuda_mmvq_multi_candidate(nj) && ggml_cuda_mmvq_multi_siblings(node, nj)) {
+                sib.push_back(j);
+                continue;
+            }
+            // stop at a node that writes into src1 (in place, through a view)
+            if (!ggml_cuda_is_view_or_noop(nj) && ggml_cuda_view_root(nj) == root1) {
+                break;
+            }
+        }
+        if (sib.empty()) {
+            continue;
+        }
+        std::vector<ggml_tensor *> run, kept;
+        size_t k = 0;
+        for (int j = i + 1; j <= sib.back(); ++j) {
+            if (k < sib.size() && sib[k] == j) {
+                run.push_back(cgraph->nodes[j]);
+                ++k;
+            } else {
+                kept.push_back(cgraph->nodes[j]);
+            }
+        }
+        std::copy(run.begin(), run.end(), cgraph->nodes + i + 1);
+        std::copy(kept.begin(), kept.end(), cgraph->nodes + i + 1 + run.size());
+        i += (int) run.size();
+    }
+}
+
+// MUL_MAT [-> views] -> MUL_MAT ... with the same src1 and weights of the same type and row size, all for MMVQ: one launch
+// (ggml_cuda_mm_fusion_args_host::multi_n)
+static int ggml_cuda_try_fuse_mmvq_multi(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * node = cgraph->nodes[i];
+    if (ggml_cuda_fusion_mmvq_multi_disabled() || !ggml_cuda_mmvq_multi_candidate(node)) {
+        return 0;
+    }
+    const ggml_tensor * src0 = node->src[0];
+    const ggml_tensor * src1 = node->src[1];
+    const int cc        = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    const int warp_size = ggml_cuda_info().devices[cuda_ctx->device].warp_size;
+    const int64_t ne11  = src1->ne[1];
+    // the choice of ggml_cuda_mul_mat for this node must be MMVQ
+    if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, node, cc) ||
+        ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false) ||
+        ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false) ||
+        !ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+        return 0;
+    }
+
+    ggml_cuda_mm_fusion_args_host fusion = {};
+    int last = i;
+    for (int j = i + 1; j < cgraph->n_nodes && fusion.multi_n < GGML_CUDA_MMVQ_MULTI_MAX; ++j) {
+        ggml_tensor * nj = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(nj)) {
+            continue;
+        }
+        if (!ggml_cuda_mmvq_multi_candidate(nj) || !ggml_cuda_mmvq_multi_siblings(node, nj) ||
+            ggml_cuda_tensors_overlap(nj, src1) || ggml_cuda_tensors_overlap(nj, node)) {
+            break;
+        }
+        bool overlap = false;
+        for (int m = 0; m < fusion.multi_n; ++m) {
+            overlap = overlap || ggml_cuda_tensors_overlap(nj, fusion.multi_dst[m]);
+        }
+        if (overlap) {
+            break;
+        }
+        fusion.multi_src0[fusion.multi_n] = nj->src[0];
+        fusion.multi_dst[fusion.multi_n]  = nj;
+        fusion.multi_n++;
+        last = j;
+    }
+    if (fusion.multi_n == 0 || ggml_cuda_tensors_overlap(node, src1)) {
+        return 0;
+    }
+    ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, nullptr, node, &fusion);
+    return last - i;
+}
+
 static bool ggml_cuda_fusion_set_rows_pair_disabled() {
     static const bool disabled = getenv("GGML_CUDA_NO_SET_ROWS_PAIR") != nullptr;
     return disabled;
@@ -657,8 +778,6 @@ static int ggml_cuda_try_fuse_set_rows_pair(ggml_backend_cuda_context * cuda_ctx
     }
     return j - i;
 }
-
-static const ggml_tensor * ggml_cuda_view_root(const ggml_tensor * t);
 
 // graph_optimize: the fused L2 clip and RMS norm with the FWHT after them (ggml_cuda_try_fuse_rms_norm_fwht,
 // ggml_cuda_try_fuse_l2_clip) read their input while they write the FWHT: keep the input alive until the FWHT, so
