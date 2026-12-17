@@ -858,6 +858,26 @@ static void ggml_cuda_keep_fwht_inputs(ggml_cgraph * cgraph, ggml_backend_graph_
             params->add_alloc_dep(params->user_data, t->src[0], mm);
             continue;
         }
+        // -> RESHAPE -> MUL(UNARY(gate), .) (ggml_cuda_try_fuse_fwht_unary_mul): the rotation input and the gate are
+        // read by the fused kernel, keep them until the MUL
+        for (int j = i + 1; j < cgraph->n_nodes && j <= i + 8; ++j) {
+            ggml_tensor * mul = cgraph->nodes[j];
+            if (mul->op != GGML_OP_MUL || mul->src[1] == nullptr) {
+                continue;
+            }
+            const int r = mul->src[0]->op == GGML_OP_RESHAPE && mul->src[0]->src[0] == mm ? 0 :
+                          mul->src[1]->op == GGML_OP_RESHAPE && mul->src[1]->src[0] == mm ? 1 : -1;
+            const ggml_tensor * un = r >= 0 ? mul->src[1 - r] : nullptr;
+            if (un && un->op == GGML_OP_UNARY) {
+                const ggml_tensor * roots[] = { ggml_cuda_view_root(mm->src[1]), ggml_cuda_view_root(un->src[0]) };
+                for (const ggml_tensor * root : roots) {
+                    if (root->op != GGML_OP_NONE) {
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(root), mul);
+                    }
+                }
+            }
+            break;
+        }
         // [MUL(x, w)] -> L2_NORM -> SCALE [-> MUL(f)]: the computed inputs of the nodes of up to 4 such nodes back
         // (x may be the result of a SCALE or MUL itself, the few more kept alive are small)
         for (int k = 0; k < 4 && (t->op == GGML_OP_MUL || t->op == GGML_OP_SCALE || t->op == GGML_OP_L2_NORM); ++k) {
@@ -1648,6 +1668,39 @@ static int ggml_cuda_try_fuse_moe_reduction_short_conv(ggml_backend_cuda_context
     args.cur_out   = (float *) red->data;
     ggml_cuda_op_short_conv(*cuda_ctx, args);
     return j + n - 1 - i;
+}
+
+// FWHT MUL_MAT -> RESHAPE -> UNARY(gate) -> MUL(gate, rotated) whose result MMVQ reads (the gated output of an Inkling 2
+// attention after its V rotation): one kernel does the rotation, the gate and the q8_1 copy
+static int ggml_cuda_try_fuse_fwht_unary_mul(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = getenv("GGML_CUDA_NO_FWHT_UNARY_MUL") != nullptr || getenv("GGML_CUDA_NO_UNARY_MUL_Q8_1") != nullptr;
+    const ggml_tensor * mm = cgraph->nodes[i];
+    if (disabled || i + 4 > cgraph->n_nodes || mm->op != GGML_OP_MUL_MAT || !ggml_cuda_op_mul_mat_use_fwht(mm) ||
+        mm->src[1]->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm->src[1]) || !ggml_is_contiguous(mm)) {
+        return 0;
+    }
+    const ggml_tensor * rs  = cgraph->nodes[i + 1];
+    ggml_tensor *       un  = cgraph->nodes[i + 2];
+    ggml_tensor *       mul = cgraph->nodes[i + 3];
+    if (rs->op != GGML_OP_RESHAPE || rs->src[0] != mm || un->op != GGML_OP_UNARY || mul->op != GGML_OP_MUL ||
+        !((mul->src[0] == rs && mul->src[1] == un) || (mul->src[0] == un && mul->src[1] == rs))) {
+        return 0;
+    }
+    const int     idxs[] = { i, i + 1, i + 2, i + 3 };
+    const ggml_op ops[]  = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL };
+    const int     out    = i + 3;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, &out, 1) || !ggml_cuda_op_unary_mul_q8_1_supported(un, mul) ||
+        ggml_cuda_tensors_overlap(mul, mm->src[1]) || ggml_cuda_tensors_overlap(mul, un->src[0])) {
+        return 0;
+    }
+    void * q8_1 = ggml_cuda_q8_1_share_prefill(*cuda_ctx, cgraph, i + 3, mul);
+    if (q8_1 == nullptr) {
+        return 0;
+    }
+    if (!ggml_cuda_op_fwht_unary_mul_q8_1(*cuda_ctx, mm->src[1], un, mul, q8_1)) {
+        GGML_ABORT("fwht unary mul: q8_1 share prefilled but not supported");
+    }
+    return 3;
 }
 
 static bool ggml_cuda_fusion_short_conv_pair_disabled() {

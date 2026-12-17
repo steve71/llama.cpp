@@ -825,6 +825,24 @@ struct test_unary_mul : public test_case {
             std::string tail = "")
         : op(op), type(type), ne(ne), swap(swap), layout(std::move(layout)), tail(std::move(tail)) {}
 
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "h") == 0) {
+                // the normalized Sylvester Hadamard matrix
+                const int64_t n = t->ne[0];
+                std::vector<float> data(n*n);
+                for (int64_t r = 0; r < n; r++) {
+                    for (int64_t c = 0; c < n; c++) {
+                        data[r*n + c] = (__builtin_popcountll(r & c) % 2 == 0 ? 1.0f : -1.0f) / sqrtf((float) n);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+                continue;
+            }
+            init_tensor_uniform(t);
+        }
+    }
+
     // `ne` viewed out of a wider tensor: rows stay contiguous, but the stride exceeds the width
     ggml_tensor * padded(ggml_context * ctx, const char * name, int64_t mul0, int64_t off0) {
         std::array<int64_t, 4> ne_w = ne;
@@ -878,6 +896,17 @@ struct test_unary_mul : public test_case {
             // VIEW between UNARY and MUL
             a = ggml_new_tensor(ctx, type, 4, ne.data());
             b = nullptr;
+        } else if (layout == "rot") {
+            // the other operand is a Hadamard rotation of rows of 64 (GGML_HINT_SRC0_IS_HADAMARD), as the V rotation
+            // after the Inkling 2 attention
+            a = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_tensor * src = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_set_name(src, "src");
+            ggml_tensor * h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 64);
+            ggml_set_name(h, "h");
+            b = ggml_mul_mat(ctx, h, ggml_reshape_2d(ctx, src, 64, ggml_nelements(src)/64));
+            ggml_mul_mat_set_hint(b, GGML_HINT_SRC0_IS_HADAMARD);
+            b = ggml_reshape_4d(ctx, b, ne[0], ne[1], ne[2], ne[3]);
         } else if (layout == "gate") {
             // small gate on src1
             const std::array<int64_t, 4> ne_gate = { 1, ne[1], ne[2], ne[3] };
@@ -889,7 +918,7 @@ struct test_unary_mul : public test_case {
         if (a != nullptr) {
             ggml_set_name(a, "a");
         }
-        if (b != nullptr) {
+        if (b != nullptr && layout != "rot") {
             ggml_set_name(b, "b");
         }
 
@@ -923,7 +952,8 @@ struct test_unary_mul : public test_case {
             ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, ne[0], 64);
             ggml_set_name(w, "w");
             ggml_tensor * mul = out;
-            out = ggml_mul_mat(ctx, w, ggml_reshape_2d(ctx, out, ne[0], ggml_nelements(out)/ne[0]));
+            // read as is when 2D, as in the model: the q8_1 copy is shared with the MUL_MAT that reads the MUL itself
+            out = ggml_mul_mat(ctx, w, ne[2] == 1 && ne[3] == 1 ? out : ggml_reshape_2d(ctx, out, ne[0], ggml_nelements(out)/ne[0]));
             ggml_set_name(out, "out");
             verify = { mul, out };
             return out;
@@ -4389,6 +4419,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{ {3072, 1, 1, 1}, {3072, 5, 1, 1}, {256, 3, 1, 1}, {64, 2, 1, 1} }) {
                 test_cases.emplace_back(new test_unary_mul(op, type, ne, false, "packed", "mmvq"));
                 test_cases.emplace_back(new test_unary_mul(op, type, ne, true, "halves", "mmvq"));
+                if (type == GGML_TYPE_F32) {
+                    test_cases.emplace_back(new test_unary_mul(op, type, ne, true, "rot", "mmvq"));
+                    test_cases.emplace_back(new test_unary_mul(op, type, ne, true, "rot", ""));
+                }
             }
             test_cases.emplace_back(new test_unary_mul(op, type, { 128, 2, 2, 2 }, false, "bcast"));
             test_cases.emplace_back(new test_unary_mul(op, type, { 128, 2, 2, 2 }, false, "rep_ne0"));

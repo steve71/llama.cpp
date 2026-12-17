@@ -98,6 +98,11 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
 bool ggml_cuda_op_unary_mul_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node, void * q8_1);
 bool ggml_cuda_op_unary_mul_q8_1_supported(const ggml_tensor * unary_node, const ggml_tensor * mul_node);
 
+// as ggml_cuda_op_unary_mul_q8_1, with the other operand of the MUL the FWHT (ggml_cuda_op_fwht) of fwht_src, done in the
+// same kernel; false if not supported (only FWHT rows of 64)
+bool ggml_cuda_op_fwht_unary_mul_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * fwht_src, ggml_tensor * unary_node,
+        ggml_tensor * mul_node, void * q8_1);
+
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 
 __device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {

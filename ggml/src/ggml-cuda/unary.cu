@@ -764,18 +764,49 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
 }
 
 // unary_gated_op_kernel for F32 with one row per blockIdx.y that also writes y as quantize_q8_1 would, rows of
-// nc_padded values padded with zeros; nc is a multiple of QK8_1, so the threads of a q8_1 block are in one warp
-template <float (*op)(float)>
+// nc_padded values padded with zeros; nc is a multiple of QK8_1, so the threads of a q8_1 block are in one warp.
+// N > 0: g is the FWHT of segments of N values of gs (contiguous rows of nc), done here as fwht_cuda does it; nc and
+// blockDim.x are multiples of N, so a segment is in one thread block, one value per thread
+template <float (*op)(float), int N>
 static __global__ void unary_gated_q8_1_kernel(const float * x, const float * g, float * dst, block_q8_1 * y, const int nc,
-        const int nc_padded, const int64_t o0, const int64_t o1) {
+        const int nc_padded, const int64_t o0, const int64_t o1, const float * gs, const float gscale) {
     ggml_cuda_pdl_lc();
     const int     i0  = blockDim.x*blockIdx.x + threadIdx.x;
     const int64_t row = blockIdx.y;
 
-    if (i0 >= nc_padded) {
-        return;
+    float gv = 0.0f;
+    if constexpr (N > 0) {
+        constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+        __shared__ float s[CUDA_GLU_BLOCK_SIZE];
+        const int tid  = threadIdx.x;
+        const int lane = tid % warp_size;
+
+        // every thread of the block takes part in the exchanges
+        ggml_cuda_pdl_sync();
+        float r = i0 < nc ? gs[row*nc + i0] * gscale : 0.0f;
+#pragma unroll
+        for (int h = 1; h < warp_size && h < N; h *= 2) {
+            const float r2 = ggml_cuda_shfl_xor(r, h, warp_size);
+            r = (lane & h) == 0 ? r + r2 : r2 - r;
+        }
+#pragma unroll
+        for (int h = warp_size; h < N; h *= 2) {
+            s[tid] = r;
+            __syncthreads();
+            const float r2 = s[tid ^ h];
+            r = (tid & h) == 0 ? r + r2 : r2 - r;
+            __syncthreads();
+        }
+        gv = r;
+        if (i0 >= nc_padded) {
+            return;
+        }
+    } else {
+        if (i0 >= nc_padded) {
+            return;
+        }
+        ggml_cuda_pdl_sync();
     }
-    ggml_cuda_pdl_sync();
     block_q8_1 & blk = y[(row*nc_padded + i0) / QK8_1];
     if (i0 >= nc) {
         blk.qs[i0 % QK8_1] = 0;
@@ -785,7 +816,10 @@ static __global__ void unary_gated_q8_1_kernel(const float * x, const float * g,
         return;
     }
 
-    const float v = op(x[row*o0 + i0]) * g[row*o1 + i0];
+    if constexpr (N == 0) {
+        gv = g[row*o1 + i0];
+    }
+    const float v = op(x[row*o0 + i0]) * gv;
     dst[row*nc + i0] = v;
 
     float amax = fabsf(v);
@@ -797,6 +831,40 @@ static __global__ void unary_gated_q8_1_kernel(const float * x, const float * g,
     if (i0 % QK8_1 == 0) {
         blk.ds = make_half2(d, d * sum);
     }
+}
+
+bool ggml_cuda_op_fwht_unary_mul_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * fwht_src, ggml_tensor * unary_node,
+        ggml_tensor * mul_node, void * q8_1) {
+    const ggml_tensor * unary_src = unary_node->src[0];
+    const int     nc        = unary_src->ne[0];
+    const int     n         = fwht_src->ne[0];
+    if (n != 64 || nc % n != 0 || CUDA_GLU_BLOCK_SIZE % n != 0 || fwht_src->type != GGML_TYPE_F32 || !ggml_is_contiguous(fwht_src) ||
+        ggml_nelements(fwht_src) != ggml_nelements(mul_node) || !ggml_cuda_op_unary_mul_q8_1_supported(unary_node, mul_node)) {
+        return false;
+    }
+    const int     nc_padded = GGML_PAD(nc, MATRIX_ROW_PADDING);
+    const int64_t nrows     = ggml_nrows(mul_node);
+    const int64_t o0        = unary_src->nb[1] / sizeof(float);
+
+    const dim3 grid((nc_padded + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE, nrows, 1);
+    const ggml_cuda_kernel_launch_params params(grid, dim3(CUDA_GLU_BLOCK_SIZE, 1, 1), 0, ctx.stream());
+    const float * x  = (const float *) unary_src->data;
+    const float * gs = (const float *) fwht_src->data;
+    float       * d  = (float *) mul_node->data;
+    block_q8_1  * y  = (block_q8_1 *) q8_1;
+    const float   sc = 1 / sqrtf(n); // as ggml_cuda_op_fwht
+    switch (ggml_get_unary_op(unary_node)) {
+        case GGML_UNARY_OP_SILU:
+            ggml_cuda_kernel_launch(unary_gated_q8_1_kernel<op_silu, 64>, params, x, nullptr, d, y, nc, nc_padded, o0, 0, gs, sc);
+            break;
+        case GGML_UNARY_OP_SIGMOID:
+            ggml_cuda_kernel_launch(unary_gated_q8_1_kernel<op_sigmoid, 64>, params, x, nullptr, d, y, nc, nc_padded, o0, 0, gs, sc);
+            break;
+        default:
+            ggml_cuda_kernel_launch(unary_gated_q8_1_kernel<op_softplus, 64>, params, x, nullptr, d, y, nc, nc_padded, o0, 0, gs, sc);
+            break;
+    }
+    return true;
 }
 
 bool ggml_cuda_op_unary_mul_q8_1_supported(const ggml_tensor * unary_node, const ggml_tensor * mul_node) {
@@ -833,13 +901,13 @@ bool ggml_cuda_op_unary_mul_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * 
     block_q8_1  * y = (block_q8_1 *) q8_1;
     switch (ggml_get_unary_op(unary_node)) {
         case GGML_UNARY_OP_SILU:
-            ggml_cuda_kernel_launch(unary_gated_q8_1_kernel<op_silu>, params, x, g, d, y, nc, nc_padded, o0, o1);
+            ggml_cuda_kernel_launch(unary_gated_q8_1_kernel<op_silu, 0>, params, x, g, d, y, nc, nc_padded, o0, o1, nullptr, 0.0f);
             break;
         case GGML_UNARY_OP_SIGMOID:
-            ggml_cuda_kernel_launch(unary_gated_q8_1_kernel<op_sigmoid>, params, x, g, d, y, nc, nc_padded, o0, o1);
+            ggml_cuda_kernel_launch(unary_gated_q8_1_kernel<op_sigmoid, 0>, params, x, g, d, y, nc, nc_padded, o0, o1, nullptr, 0.0f);
             break;
         default:
-            ggml_cuda_kernel_launch(unary_gated_q8_1_kernel<op_softplus>, params, x, g, d, y, nc, nc_padded, o0, o1);
+            ggml_cuda_kernel_launch(unary_gated_q8_1_kernel<op_softplus, 0>, params, x, g, d, y, nc, nc_padded, o0, o1, nullptr, 0.0f);
             break;
     }
     return true;
