@@ -13,14 +13,27 @@
 // the fused kernels keep the operation order of the unfused graph where it is cheap to do so,
 // __fmul_rn/__fadd_rn stop the compiler from contracting a separate MUL and ADD into one FMA
 
+// with y, also the q8_1 copy of dst as quantize_q8_1 writes it (rows of ne0_padded values, padded with zeros):
+// the threads of a q8_1 block are in one warp, as ne0 is a multiple of QK8_1
 static __global__ void situ_f32(
         const float * gate, const float * up, float * dst, const int ne0, const int ne1, const int ne2, const int64_t nrows,
         const int64_t g_s1, const int64_t g_s2, const int64_t g_s3, const int64_t u_s1, const int64_t u_s2, const int64_t u_s3,
-        const float s0, const float b0, const float s1, const float b1, const float s2, const float b2, const float s3, const float b3) {
+        const float s0, const float b0, const float s1, const float b1, const float s2, const float b2, const float s3, const float b3,
+        block_q8_1 * y, const int ne0_padded) {
     ggml_cuda_pdl_lc();
     const int i0 = blockIdx.x*blockDim.x + threadIdx.x;
 
     ggml_cuda_pdl_sync();
+    if (y && i0 >= ne0 && i0 < ne0_padded) {
+        for (int64_t row = blockIdx.y; row < nrows; row += gridDim.y) {
+            block_q8_1 & q = y[(row*ne0_padded + i0) / QK8_1];
+            q.qs[i0 % QK8_1] = 0;
+            if (i0 % QK8_1 == 0) {
+                q.ds = make_half2(0.0f, 0.0f);
+            }
+        }
+        return;
+    }
     if (i0 >= ne0) {
         return;
     }
@@ -37,12 +50,26 @@ static __global__ void situ_f32(
         const float sig = 1.0f/(1.0f + expf(-g));
         const float lin = s3*tanhf(s2*u + b2) + b3;
 
-        dst[row*ne0 + i0] = __fmul_rn(__fmul_rn(act, sig), lin);
+        const float v = __fmul_rn(__fmul_rn(act, sig), lin);
+        dst[row*ne0 + i0] = v;
+
+        if (y) {
+            float amax = fabsf(v);
+            amax = warp_reduce_max<QK8_1>(amax);
+            const float  d = amax / 127.0f;
+            const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
+            const int  sum = warp_reduce_sum<QK8_1, true>((int) q);
+            block_q8_1 & blk = y[(row*ne0_padded + i0) / QK8_1];
+            blk.qs[i0 % QK8_1] = q;
+            if (i0 % QK8_1 == 0) {
+                blk.ds = make_half2(d, d * sum);
+            }
+        }
     }
 }
 
 void ggml_cuda_op_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
-        const float * s, const float * b, ggml_tensor * dst) {
+        const float * s, const float * b, ggml_tensor * dst, void * q8_1) {
     GGML_ASSERT(gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
     GGML_ASSERT(gate->nb[0] == sizeof(float) && up->nb[0] == sizeof(float) && ggml_is_contiguous(dst));
     GGML_ASSERT(ggml_are_same_shape(gate, up) && ggml_are_same_shape(gate, dst));
@@ -50,15 +77,18 @@ void ggml_cuda_op_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * gate
     const int64_t ne0   = gate->ne[0];
     const int64_t nrows = ggml_nrows(gate);
 
+    GGML_ASSERT(!q8_1 || ne0 % QK8_1 == 0);
+    const int64_t ne0_padded = q8_1 ? GGML_PAD(ne0, MATRIX_ROW_PADDING) : ne0;
+
     const int  block_size = 256;
-    const dim3 grid((ne0 + block_size - 1)/block_size, std::min<int64_t>(nrows, 65535), 1);
+    const dim3 grid((ne0_padded + block_size - 1)/block_size, std::min<int64_t>(nrows, 65535), 1);
 
     const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
     ggml_cuda_kernel_launch(situ_f32, params,
             (const float *) gate->data, (const float *) up->data, (float *) dst->data, (int) ne0, (int) gate->ne[1], (int) gate->ne[2], nrows,
             (int64_t) (gate->nb[1]/sizeof(float)), (int64_t) (gate->nb[2]/sizeof(float)), (int64_t) (gate->nb[3]/sizeof(float)),
             (int64_t) (up->nb[1]/sizeof(float)), (int64_t) (up->nb[2]/sizeof(float)), (int64_t) (up->nb[3]/sizeof(float)),
-            s[0], b[0], s[1], b[1], s[2], b[2], s[3], b[3]);
+            s[0], b[0], s[1], b[1], s[2], b[2], s[3], b[3], (block_q8_1 *) q8_1, (int) ne0_padded);
 }
 
 // one thread per (channel, run of tokens of one sequence). the last K columns of x stay in registers, right-aligned in
@@ -783,7 +813,13 @@ static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         ggml_get_op_params_f32(nd[0], 1), ggml_get_op_params_f32(nd[2], 1), ggml_get_op_params_f32(nd[6], 1), ggml_get_op_params_f32(nd[8], 1),
     };
 
-    ggml_cuda_op_situ(*cuda_ctx, gate, up, s, b, nd[9]);
+    // the down projection of the experts reads the result: write its q8_1 copy too
+    static const bool no_q8_1 = getenv("GGML_CUDA_NO_SITU_Q8_1") != nullptr;
+    void * q8_1 = nullptr;
+    if (!no_q8_1 && nd[9]->ne[0] % QK8_1 == 0 && ggml_is_contiguous(nd[9])) {
+        q8_1 = ggml_cuda_q8_1_share_prefill(*cuda_ctx, cgraph, i + n - 1, nd[9]);
+    }
+    ggml_cuda_op_situ(*cuda_ctx, gate, up, s, b, nd[9], q8_1);
     return n - 1;
 }
 

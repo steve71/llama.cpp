@@ -29,8 +29,9 @@ int ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_depth
 #define GGML_CUDA_REL_BIAS_MAX_K 16
 
 // situ(g, u) = (s1*tanh(s0*g + b0) + b1)*sigmoid(g)*(s3*tanh(s2*u + b2) + b3), with s and b of the four SCALE nodes
+// with q8_1 (ne0 a multiple of QK8_1), it also writes the q8_1 copy of dst that quantize_row_q8_1_cuda makes for MMVQ
 void ggml_cuda_op_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
-        const float * s, const float * b, ggml_tensor * dst);
+        const float * s, const float * b, ggml_tensor * dst, void * q8_1 = nullptr);
 
 // causal short conv: x = [past; cur^T], y = conv(x, w) (+ input-dependent taps per head), dst = s*(cur + y) + b (+ res)
 // the K - 1 columns of x that end at token Ts - 1 - slot are the conv state of slot, for the last kw slots (kw = 1 without rollback)
