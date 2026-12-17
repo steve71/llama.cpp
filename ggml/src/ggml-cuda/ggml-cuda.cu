@@ -2699,7 +2699,7 @@ static void ggml_cuda_q8_1_share_begin(ggml_backend_cuda_context & ctx, const gg
     }
     const ggml_tensor * src1 = node->src[1];
     int last = -1;
-    constexpr int max_scan = 64;
+    constexpr int max_scan = 512; // the gate of an attention layer reads the input of Q, K and V after the attention
     for (int j = i + 1; j < cgraph->n_nodes && j <= i + max_scan; ++j) {
         const ggml_tensor * nj = cgraph->nodes[j];
         if (ggml_cuda_q8_1_share_candidate(nj) && nj->src[1] == src1) {
