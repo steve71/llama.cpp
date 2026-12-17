@@ -8,6 +8,7 @@
 #include "norm.cuh"
 
 #include <initializer_list>
+#include "set-rows.cuh"
 
 // the fused kernels keep the operation order of the unfused graph where it is cheap to do so,
 // __fmul_rn/__fadd_rn stop the compiler from contracting a separate MUL and ADD into one FMA
@@ -591,6 +592,40 @@ static int ggml_cuda_fwht_after(const ggml_cgraph * cgraph, int end, const ggml_
         return -1;
     }
     return j;
+}
+
+static bool ggml_cuda_fusion_set_rows_pair_disabled() {
+    static const bool disabled = getenv("GGML_CUDA_NO_SET_ROWS_PAIR") != nullptr;
+    return disabled;
+}
+
+// SET_ROWS [-> views] -> SET_ROWS into another tensor of the same type (the K and V cache writes of a layer)
+static int ggml_cuda_try_fuse_set_rows_pair(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * a = cgraph->nodes[i];
+    if (ggml_cuda_fusion_set_rows_pair_disabled() || a->op != GGML_OP_SET_ROWS) {
+        return 0;
+    }
+    int j = i + 1;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_SET_ROWS) {
+        return 0;
+    }
+    ggml_tensor * b = cgraph->nodes[j];
+    // b must not read or write what a writes, and must not write what a reads
+    for (const ggml_tensor * t : { b->src[0], b->src[1], b }) {
+        if (ggml_cuda_tensors_overlap(t, a)) {
+            return 0;
+        }
+    }
+    if (ggml_cuda_tensors_overlap(b, a->src[0]) || ggml_cuda_tensors_overlap(b, a->src[1])) {
+        return 0;
+    }
+    if (!ggml_cuda_op_set_rows_pair(*cuda_ctx, a, b)) {
+        return 0;
+    }
+    return j - i;
 }
 
 static bool ggml_cuda_fusion_rms_norm_fwht_disabled() {
@@ -1351,6 +1386,8 @@ int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgrap
             return ggml_cuda_try_fuse_situ(cuda_ctx, cgraph, i);
         case GGML_OP_PAD:
             return ggml_cuda_try_fuse_rel_bias(cuda_ctx, cgraph, i);
+        case GGML_OP_SET_ROWS:
+            return ggml_cuda_try_fuse_set_rows_pair(cuda_ctx, cgraph, i);
         default:
             return 0;
     }

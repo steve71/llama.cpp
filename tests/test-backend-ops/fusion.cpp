@@ -1251,6 +1251,83 @@ struct test_rms_norm_hadamard : public test_case {
     }
 };
 
+// two SET_ROWS into two caches one after the other, as the K and V cache writes of a layer
+struct test_set_rows_pair : public test_case {
+    const ggml_type type_dst;
+    const ggml_type type_idx;
+    const std::array<int64_t, 4> ne; // of the caches
+    const int  r;    // rows to set
+    const bool v;    // the sources are views of every other row of a wider tensor
+    const bool same; // both read the same index tensor
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SET_ROWS_PAIR";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR6(type_dst, type_idx, ne, r, v, same);
+    }
+
+    test_set_rows_pair(ggml_type type_dst = GGML_TYPE_Q8_0, ggml_type type_idx = GGML_TYPE_I64,
+            std::array<int64_t, 4> ne = {1024, 64, 1, 1}, int r = 2, bool v = false, bool same = false)
+        : type_dst(type_dst), type_idx(type_idx), ne(ne), r(r), v(v), same(same) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        ggml_tensor * idx_a = ggml_new_tensor_3d(ctx, type_idx, r, ne[2], ne[3]);
+        ggml_set_name(idx_a, "idx_a");
+        ggml_tensor * idx_b = idx_a;
+        if (!same) {
+            idx_b = ggml_new_tensor_3d(ctx, type_idx, r, ne[2], ne[3]);
+            ggml_set_name(idx_b, "idx_b");
+        }
+        ggml_tensor * outs[2];
+        ggml_tensor * idxs[2] = { idx_a, idx_b };
+        for (int k = 0; k < 2; ++k) {
+            ggml_tensor * dst = ggml_new_tensor_4d(ctx, type_dst, ne[0], ne[1], ne[2], ne[3]);
+            ggml_set_name(dst, k == 0 ? "dst_a" : "dst_b");
+            ggml_tensor * src = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0], v ? 2*r : r, ne[2], ne[3]);
+            ggml_set_name(src, k == 0 ? "src_a" : "src_b");
+            if (v) {
+                src = ggml_view_4d(ctx, src, ne[0], r, ne[2], ne[3], 2*src->nb[1], src->nb[2], src->nb[3], 0);
+            }
+            outs[k] = ggml_set_rows(ctx, dst, src, idxs[k]);
+            ggml_set_name(outs[k], k == 0 ? "out_a" : "out");
+            verify.push_back(outs[k]);
+        }
+        if (gf) {
+            ggml_build_forward_expand(gf, outs[0]);
+        }
+        return outs[1];
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I64 || t->type == GGML_TYPE_I32) {
+                init_set_rows_row_ids(t, ne[1]);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    double max_nmse_err() override {
+        // one quantized value off by one, as test_set_rows
+        double err_estimate = type_dst == GGML_TYPE_Q8_0 ? 1.0/64.0 : type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1 ? 1.0/16.0 : 1.0/8.0;
+        err_estimate *= err_estimate;
+        return err_estimate / (0.25*double(ne[0]*r*ne[2]*ne[3]));
+    }
+};
+
 // the relative-position bias of Inkling 2: w padded with zero rows, times r, minus one sink value per column
 struct test_rel_bias : public test_case {
     const int64_t K;
@@ -4899,6 +4976,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+
+    for (ggml_type type_dst : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL, GGML_TYPE_F16 }) {
+        for (ggml_type type_idx : { GGML_TYPE_I64, GGML_TYPE_I32 }) {
+            test_cases.emplace_back(new test_set_rows_pair(type_dst, type_idx, { 1024, 64, 1, 1 }, 2, false, false));
+            test_cases.emplace_back(new test_set_rows_pair(type_dst, type_idx, { 1024, 64, 1, 1 }, 1, false, true));
+            test_cases.emplace_back(new test_set_rows_pair(type_dst, type_idx, {  256, 32, 3, 2 }, 5, true,  false));
+        }
+    }
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
