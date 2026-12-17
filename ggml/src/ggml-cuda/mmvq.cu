@@ -1141,7 +1141,9 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
     // several nodes may share one q8_1 copy of src1 (ggml_cuda_q8_1_share_begin): only the first quantizes
-    const void * src1_q8_1_d = ggml_cuda_mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream, /*share =*/ ctx.q8_1_share_src1 == src1 && !ids);
+    // with ids only a copy made by the node before (ggml_cuda_q8_1_share_prefill): the layout is the same
+    const bool q8_1_share = ctx.q8_1_share_src1 == src1 && (!ids || ctx.q8_1_share_filled);
+    const void * src1_q8_1_d = ggml_cuda_mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream, q8_1_share);
 
     const int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s11 = ne10_padded / QK8_1;
