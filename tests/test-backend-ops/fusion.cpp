@@ -1257,6 +1257,7 @@ struct test_rms_norm_mul_mat : public test_case {
     const std::array<int64_t, 4> ne; // of x
     const int64_t m;                 // rows of the weights
     const bool    v;                 // x is a view of every other row of a wider tensor
+    const bool    mmid;              // read instead by a MUL_MAT_ID through a reshape, as the experts of a MoE
 
     std::vector<ggml_tensor *> verify;
 
@@ -1269,11 +1270,35 @@ struct test_rms_norm_mul_mat : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR4(type_a, ne, m, v);
+        return VARS_TO_STR5(type_a, ne, m, v, mmid);
     }
 
-    test_rms_norm_mul_mat(ggml_type type_a = GGML_TYPE_Q4_0, std::array<int64_t, 4> ne = {2304, 1, 1, 1}, int64_t m = 64, bool v = false)
-        : type_a(type_a), ne(ne), m(m), v(v) {}
+    test_rms_norm_mul_mat(ggml_type type_a = GGML_TYPE_Q4_0, std::array<int64_t, 4> ne = {2304, 1, 1, 1}, int64_t m = 64, bool v = false,
+            bool mmid = false)
+        : type_a(type_a), ne(ne), m(m), v(v), mmid(mmid) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(7);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                if (ggml_is_view_op(t->op)) {
+                    continue;
+                }
+                // n_used distinct experts of 4 per token
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                    std::vector<int32_t> e = { 0, 1, 2, 3 };
+                    std::shuffle(e.begin(), e.end(), rng);
+                    for (int64_t c = 0; c < t->ne[0]; c++) {
+                        data[r*t->ne[0] + c] = e[c];
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+                continue;
+            }
+            init_tensor_uniform(t);
+        }
+    }
 
     double max_nmse_err() override {
         return 5e-4;
@@ -1290,6 +1315,18 @@ struct test_rms_norm_mul_mat : public test_case {
         ggml_set_name(w, "w");
         ggml_tensor * cur = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
         ggml_set_name(cur, "norm");
+        if (mmid) {
+            // as the experts of a MoE: (ne0, 1, tokens) read by MUL_MAT_ID, 2 of 4 experts per token
+            const int64_t T = ggml_nelements(cur)/ne[0];
+            ggml_tensor * e = ggml_new_tensor_3d(ctx, type_a, ne[0], m, 4);
+            ggml_set_name(e, "e");
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, T);
+            ggml_set_name(ids, "ids");
+            ggml_tensor * y = ggml_mul_mat_id(ctx, e, ggml_reshape_3d(ctx, cur, ne[0], 1, T), ids);
+            ggml_set_name(y, "out");
+            verify = { cur, y };
+            return y;
+        }
         ggml_tensor * a0 = ggml_new_tensor_2d(ctx, type_a, ne[0], m);
         ggml_set_name(a0, "a0");
         ggml_tensor * a1 = ggml_new_tensor_2d(ctx, type_a, ne[0], 2*m);
@@ -5039,6 +5076,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             }
             for (bool v : { false, true }) {
                 test_cases.emplace_back(new test_rms_norm_mul_mat(type_a, ne, 64, v));
+                test_cases.emplace_back(new test_rms_norm_mul_mat(type_a, ne, 64, v, true));
             }
         }
     }

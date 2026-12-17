@@ -1807,7 +1807,8 @@ void ggml_cuda_mul_mat_vec_q(
     if (src1_q8_1_d == nullptr) {
         const size_t q8_1_size = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
         // several nodes may share one q8_1 copy of src1 (ggml_cuda_q8_1_share_begin): only the first quantizes
-        const bool q8_1_share = ctx.q8_1_share_src1 == src1 && !ids;
+        // with ids only a copy made by the node before (ggml_cuda_q8_1_share_prefill): the layout is the same
+        const bool q8_1_share = ctx.q8_1_share_src1 == src1 && (!ids || ctx.q8_1_share_filled);
         if (q8_1_share && ctx.q8_1_share_filled && ctx.q8_1_share_buf->actual_size >= q8_1_size) {
             src1_q8_1_d = ctx.q8_1_share_buf->get();
         } else {

@@ -2722,7 +2722,10 @@ void * ggml_cuda_q8_1_share_prefill(ggml_backend_cuda_context & ctx, const ggml_
     if (disabled || ctx.q8_1_share_src1 != nullptr || !ctx.stream_context().concurrent_events.empty()) {
         return nullptr;
     }
+    // the MUL_MAT that read src1, or else the first MUL_MAT_ID that reads it as is or through a reshape (the experts)
     int last = -1;
+    const ggml_tensor * mmid_src1 = nullptr;
+    int                 mmid_idx  = -1;
     constexpr int max_scan = 512;
     for (int j = i + 1; j < cgraph->n_nodes && j <= i + max_scan; ++j) {
         const ggml_tensor * nj = cgraph->nodes[j];
@@ -2730,9 +2733,21 @@ void * ggml_cuda_q8_1_share_prefill(ggml_backend_cuda_context & ctx, const ggml_
             last = j;
             continue;
         }
+        if (mmid_idx < 0 && nj->op == GGML_OP_MUL_MAT_ID && ggml_is_quantized(nj->src[0]->type)) {
+            const ggml_tensor * b = nj->src[1];
+            if (b->type == GGML_TYPE_F32 && b->data == src1->data && b->ne[0] == src1->ne[0] && ggml_nelements(b) == ggml_nelements(src1) &&
+                ggml_is_contiguous(b) && ggml_is_contiguous(src1) && b->ne[3] == 1 && b->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
+                mmid_src1 = b;
+                mmid_idx  = j;
+            }
+        }
         if (!ggml_cuda_is_view_or_noop(nj) && ggml_cuda_tensor_writes_into(nj, src1)) {
             break;
         }
+    }
+    if (last < 0 && mmid_idx >= 0) {
+        src1 = mmid_src1;
+        last = mmid_idx;
     }
     if (last < 0) {
         return nullptr;
