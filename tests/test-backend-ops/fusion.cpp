@@ -1096,6 +1096,9 @@ struct test_situ : public test_case {
     const float beta;
     const float lb;
     const ggml_type type;
+    const bool  down; // read by the down projection of the experts, a MUL_MAT_ID with q4_0 weights
+
+    std::vector<ggml_tensor *> verify;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -1103,18 +1106,19 @@ struct test_situ : public test_case {
     }
 
     bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne, beta, lb);
+        return VARS_TO_STR5(type, ne, beta, lb, down);
     }
 
     // the unfused BF16 chain rounds after each of its 9 ops, the fused kernel once: NMSE ~9e-6
     double max_nmse_err() override {
-        return type == GGML_TYPE_F32 ? test_case::max_nmse_err() : 5e-5;
+        return down ? 5e-4 : type == GGML_TYPE_F32 ? test_case::max_nmse_err() : 5e-5;
     }
 
-    test_situ(std::array<int64_t, 3> ne = {1152, 8, 1}, float beta = 4.0f, float lb = 25.0f, ggml_type type = GGML_TYPE_F32)
-        : ne(ne), beta(beta), lb(lb), type(type) {}
+    test_situ(std::array<int64_t, 3> ne = {1152, 8, 1}, float beta = 4.0f, float lb = 25.0f, ggml_type type = GGML_TYPE_F32, bool down = false)
+        : ne(ne), beta(beta), lb(lb), type(type), down(down) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * gu = ggml_new_tensor_3d(ctx, type, 2*ne[0], ne[1], ne[2]);
@@ -1128,13 +1132,40 @@ struct test_situ : public test_case {
         act = ggml_mul(ctx, act, ggml_sigmoid(ctx, g));
         u = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, u, 1.0f/lb)), lb);
         ggml_tensor * out = ggml_mul(ctx, act, u);
+        verify.clear();
+        if (down) {
+            ggml_set_name(out, "situ");
+            ggml_tensor * e = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0, ne[0], 64, 2*ne[1]);
+            ggml_set_name(e, "e");
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, ne[1], ne[2]);
+            ggml_set_name(ids, "ids");
+            ggml_tensor * y = ggml_mul_mat_id(ctx, e, out, ids);
+            ggml_set_name(y, "out");
+            verify = { out, y };
+            return y;
+        }
         ggml_set_name(out, "out");
         return out;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(11);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            init_tensor_uniform(t, -40.0f, 40.0f);
+            if (t->type == GGML_TYPE_I32) {
+                // n_expert_used distinct experts of 2*n_expert_used per token
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                    std::vector<int32_t> e(2*t->ne[0]);
+                    std::iota(e.begin(), e.end(), 0);
+                    std::shuffle(e.begin(), e.end(), rng);
+                    std::copy(e.begin(), e.begin() + t->ne[0], data.begin() + r*t->ne[0]);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (t->type != GGML_TYPE_F32) {
+                init_tensor_uniform(t);
+            } else {
+                init_tensor_uniform(t, -40.0f, 40.0f);
+            }
         }
     }
 };
@@ -4608,6 +4639,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (int64_t n_tokens : { 1, 3, 32 }) {
         test_cases.emplace_back(new test_situ({1152, 8, n_tokens}, 4.0f, 25.0f));
     }
+    for (int64_t n_tokens : { 1, 2, 4, 8, 9 }) {
+        test_cases.emplace_back(new test_situ({1152, 8, n_tokens}, 4.0f, 25.0f, GGML_TYPE_F32, true));
+    }
+    test_cases.emplace_back(new test_situ({64, 2, 5}, 2.0f, 10.0f, GGML_TYPE_F32, true));
     test_cases.emplace_back(new test_situ({64, 2, 5}, 2.0f, 10.0f));
     test_cases.emplace_back(new test_situ({1152, 8, 32}, 4.0f, 25.0f, GGML_TYPE_BF16));
     for (bool with_w : { false, true }) {
