@@ -98,6 +98,8 @@ typedef uint32_t ggml_cuda_thread_mask_t;
 #define cudaStreamNonBlocking musaStreamNonBlocking
 #define cudaStreamPerThread musaStreamPerThread
 #define cudaStreamSynchronize musaStreamSynchronize
+#define cudaStreamQuery musaStreamQuery
+#define cudaErrorNotReady musaErrorNotReady
 #define cudaStreamWaitEvent musaStreamWaitEvent
 #define cudaStream_t musaStream_t
 #define cudaSuccess musaSuccess

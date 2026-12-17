@@ -2413,13 +2413,23 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     }
 
     if (backend_src != backend_dst) {
-        // the copy runs on the src stream, so it must wait for the work queued on the dst stream that still reads dst
-        if (!cuda_ctx_dst->copy_event) {
-            ggml_cuda_set_device(cuda_ctx_dst->device);
-            CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_dst->copy_event, cudaEventDisableTiming));
+        // the copy runs on the src stream, so it must wait for the work queued on the dst stream that still reads dst.
+        // Not when the dst stream is idle (e.g. the scheduler has just synchronized it): the work queued on it later is
+        // ordered after the copy by the wait below. A cross-device event wait costs tens of us on some systems (HIP)
+        ggml_cuda_set_device(cuda_ctx_dst->device);
+        const cudaError_t dst_idle = cudaStreamQuery(cuda_ctx_dst->stream());
+        if (dst_idle != cudaSuccess) {
+            if (dst_idle != cudaErrorNotReady) {
+                CUDA_CHECK(dst_idle);
+            }
+            (void) cudaGetLastError(); // not ready is not an error
+            if (!cuda_ctx_dst->copy_event) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_dst->copy_event, cudaEventDisableTiming));
+            }
+            CUDA_CHECK(cudaEventRecord(cuda_ctx_dst->copy_event, cuda_ctx_dst->stream()));
+            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_src->stream(), cuda_ctx_dst->copy_event, 0));
         }
-        CUDA_CHECK(cudaEventRecord(cuda_ctx_dst->copy_event, cuda_ctx_dst->stream()));
-        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_src->stream(), cuda_ctx_dst->copy_event, 0));
+        ggml_cuda_set_device(cuda_ctx_src->device);
 
         // copy on src stream
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
