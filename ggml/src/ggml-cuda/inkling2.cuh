@@ -83,5 +83,16 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
         const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * gate, ggml_tensor * dst);
 
 // relative-position bias: dst[j, c] = w[:, j] . r[:, c] - s[c] for the rows j of w, -s[c] for the zero rows padded after them
+// r computed in the kernel from contiguous rows x of K values: scale*l2_norm(x*w, eps) + bias (the fused L2 clip of Inkling 2)
+struct ggml_cuda_rel_bias_clip {
+    const float * x;
+    const float * w;     // [K, w_rows], w_rows 1 or x_rows
+    int           w_rows;
+    int           x_rows;  // row r of x takes row r % x_rows of w
+    float         eps;
+    float         scale;
+    float         bias;
+};
+
 void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * r, const ggml_tensor * s,
-        ggml_tensor * dst);
+        ggml_tensor * dst, const ggml_cuda_rel_bias_clip * clip = nullptr);
