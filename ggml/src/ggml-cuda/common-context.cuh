@@ -184,6 +184,11 @@ struct ggml_backend_cuda_context {
     std::string name;
     cudaEvent_t copy_event = nullptr;
 
+    // work queued on the stream that reads device memory (graphs, copies from it): a copy into this backend
+    // from another one needs not wait for this stream if no such work was queued since it was last idle
+    uint64_t n_stream_reads    = 0;
+    uint64_t n_stream_reads_idle = UINT64_MAX;
+
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};

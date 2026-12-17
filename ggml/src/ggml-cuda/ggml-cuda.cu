@@ -2357,6 +2357,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cuda_ctx->n_stream_reads++;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
@@ -2378,6 +2379,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
 static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cuda_ctx->n_stream_reads++;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
@@ -2417,8 +2419,12 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         // Not when the dst stream is idle (e.g. the scheduler has just synchronized it): the work queued on it later is
         // ordered after the copy by the wait below. A cross-device event wait costs tens of us on some systems (HIP)
         ggml_cuda_set_device(cuda_ctx_dst->device);
-        const cudaError_t dst_idle = cudaStreamQuery(cuda_ctx_dst->stream());
-        if (dst_idle != cudaSuccess) {
+        const cudaError_t dst_idle = cuda_ctx_dst->n_stream_reads == cuda_ctx_dst->n_stream_reads_idle ?
+            cudaSuccess : cudaStreamQuery(cuda_ctx_dst->stream());
+        if (dst_idle == cudaSuccess) {
+            // the copies into it queued later wait for copies only
+            cuda_ctx_dst->n_stream_reads_idle = cuda_ctx_dst->n_stream_reads;
+        } else {
             if (dst_idle != cudaErrorNotReady) {
                 CUDA_CHECK(dst_idle);
             }
@@ -2430,6 +2436,8 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
             CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_src->stream(), cuda_ctx_dst->copy_event, 0));
         }
         ggml_cuda_set_device(cuda_ctx_src->device);
+
+        cuda_ctx_src->n_stream_reads++;
 
         // copy on src stream
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
@@ -3035,6 +3043,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cuda_ctx->n_stream_reads++;
 
     ggml_cuda_set_device(cuda_ctx->device);
 
