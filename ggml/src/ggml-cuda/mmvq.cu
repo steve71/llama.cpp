@@ -768,6 +768,13 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
 }
 
 // The type of dst is a runtime value: as a template parameter it would double the number of compiled kernels.
+// supports_op allows only F32 results on HIP and MUSA, there the BF16 stores are not compiled:
+// the runtime switch over the type of dst made every MMVQ launch ~2.5% slower on RDNA4.
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+static constexpr bool mmvq_dst_f32_only = true;
+#else
+static constexpr bool mmvq_dst_f32_only = false;
+#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
@@ -831,15 +838,12 @@ static __global__ void mul_mat_vec_q(
             // a negative id skips the expert, its rows of the result are zero
             if (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block && (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_dst)) {
                 const int64_t i_dst = sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + threadIdx.x;
-                switch (type_dst) {
-                    case GGML_TYPE_F32:
-                        ((float *) dst)[i_dst] = 0.0f;
-                        break;
-                    case GGML_TYPE_BF16:
-                        ((nv_bfloat16 *) dst)[i_dst] = ggml_cuda_cast<nv_bfloat16>(0.0f);
-                        break;
-                    default:
-                        __trap(); // the host code allows F32 and BF16 results only
+                if (mmvq_dst_f32_only || type_dst == GGML_TYPE_F32) {
+                    ((float *) dst)[i_dst] = 0.0f;
+                } else if (type_dst == GGML_TYPE_BF16) {
+                    ((nv_bfloat16 *) dst)[i_dst] = ggml_cuda_cast<nv_bfloat16>(0.0f);
+                } else {
+                    __trap(); // the host code allows F32 and BF16 results only
                 }
             }
             return;
@@ -1082,15 +1086,12 @@ static __global__ void mul_mat_vec_q(
             }
         }
     };
-    switch (type_dst) {
-        case GGML_TYPE_F32:
-            write_back((float *) dst + offset_dst);
-            break;
-        case GGML_TYPE_BF16:
-            write_back((nv_bfloat16 *) dst + offset_dst);
-            break;
-        default:
-            __trap(); // the host code allows F32 and BF16 results only
+    if (mmvq_dst_f32_only || type_dst == GGML_TYPE_F32) {
+        write_back((float *) dst + offset_dst);
+    } else if (type_dst == GGML_TYPE_BF16) {
+        write_back((nv_bfloat16 *) dst + offset_dst);
+    } else {
+        __trap(); // the host code allows F32 and BF16 results only
     }
 
     if constexpr (!has_fusion) {
