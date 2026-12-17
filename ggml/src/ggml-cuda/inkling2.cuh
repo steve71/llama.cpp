@@ -63,6 +63,9 @@ struct ggml_cuda_short_conv_args {
 
 void ggml_cuda_op_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_short_conv_args & args);
 
+// two independent short convs with the same taps, residual and number of runs in one launch; false if they differ
+bool ggml_cuda_op_short_conv_pair(ggml_backend_cuda_context & ctx, const ggml_cuda_short_conv_args & a0, const ggml_cuda_short_conv_args & a1);
+
 // depth mix: states = [stack; rms_norm(cur)], p = softmax(scale*(states . query)), dst = p . states, written as [Q, n, T]
 // norm_cur false: cur is already normalized
 void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,

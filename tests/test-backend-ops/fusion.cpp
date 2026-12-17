@@ -1590,13 +1590,15 @@ struct test_short_conv : public test_case {
     bool run_whole_graph() override { return true; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
+    const bool pair; // two independent convs one after the other, as the K and V convs of an attention layer
+
     std::string vars() override {
-        return VARS_TO_STR8(C, Ts, S, H, n_slots, res, K, in_place);
+        return VARS_TO_STR9(C, Ts, S, H, n_slots, res, K, in_place, pair);
     }
 
     test_short_conv(int64_t C = 1024, int64_t Ts = 1, int64_t S = 1, int64_t H = 0, int64_t n_slots = 0, bool res = false, int64_t K = 4,
-            bool in_place = false)
-        : C(C), Ts(Ts), S(S), H(H), n_slots(n_slots), res(res), K(K), in_place(in_place) {}
+            bool in_place = false, bool pair = false)
+        : C(C), Ts(Ts), S(S), H(H), n_slots(n_slots), res(res), K(K), in_place(in_place), pair(pair) {}
 
     // the inputs only: the rollback windows are an overlapping view
     void initialize_tensors(ggml_context * ctx) override {
@@ -1612,18 +1614,29 @@ struct test_short_conv : public test_case {
         const int64_t K1 = K - 1;
         const int64_t T  = Ts*S;
 
-        ggml_tensor * hist = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K1, C + 64, S);
-        ggml_tensor * cur  = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T), 0.5f);
-        ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, C);
-        ggml_set_name(hist, "hist");
-
-        ggml_tensor * dyn = nullptr;
-        if (H) {
-            dyn = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K*H, T), 1.0f);
-            if (gf) {
-                ggml_build_forward_expand(gf, dyn);
+        // the computed inputs of all convs first, as in the model
+        const int n_chain = pair ? 2 : 1;
+        ggml_tensor * curs[2] = {};
+        ggml_tensor * dyns[2] = {};
+        for (int c = 0; c < n_chain; ++c) {
+            curs[c] = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T), 0.5f);
+            if (gf && pair) {
+                ggml_build_forward_expand(gf, curs[c]);
+            }
+            if (H) {
+                dyns[c] = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K*H, T), 1.0f);
+                if (gf) {
+                    ggml_build_forward_expand(gf, dyns[c]);
+                }
             }
         }
+        ggml_tensor * out = nullptr;
+        for (int c = 0; c < n_chain; ++c) {
+        ggml_tensor * hist = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K1, C + 64, S);
+        ggml_tensor * cur  = curs[c];
+        ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, C);
+        ggml_set_name(hist, "hist");
+        ggml_tensor * dyn  = dyns[c];
 
         const int64_t n_planes = std::max<int64_t>(1, n_slots);
         ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K1*(C + 64), S*n_planes);
@@ -1655,7 +1668,7 @@ struct test_short_conv : public test_case {
         }
         verify.push_back(st);
 
-        ggml_tensor * out = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), C, T);
+        out = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), C, T);
         if (dyn) {
             ggml_tensor * d3 = ggml_reshape_3d(ctx, dyn, K, H, T);
             for (int64_t lag = 0; lag < K; ++lag) {
@@ -1669,8 +1682,12 @@ struct test_short_conv : public test_case {
         if (res) {
             out = ggml_add(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T), out);
         }
-        ggml_set_name(out, "out");
         verify.push_back(out);
+        if (gf && c + 1 < n_chain) {
+            ggml_build_forward_expand(gf, out);
+        }
+        }
+        ggml_set_name(out, "out");
         return out;
     }
 };
@@ -4470,6 +4487,19 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (int64_t K : { 2, 3, 8 }) {
         test_cases.emplace_back(new test_short_conv(256, 5, 2, 4, 0, true, K));
         test_cases.emplace_back(new test_short_conv(256, 3, 1, 0, 6, false, K));
+    }
+    // two convs in one launch (the K and V convs of an attention layer)
+    test_cases.emplace_back(new test_short_conv(256, 5, 2, 4, 0, true, 3, false, true));
+    for (int64_t Ts : { 1, 3 }) {
+        for (int64_t n_slots : { 0, 4 }) {
+            for (bool in_place : { false, true }) {
+                if (in_place && n_slots) {
+                    continue;
+                }
+                test_cases.emplace_back(new test_short_conv(1024, Ts, 1, 0, n_slots, false, 4, in_place, true));
+                test_cases.emplace_back(new test_short_conv(1024, Ts, 1, 8, n_slots, false, 4, in_place, true));
+            }
+        }
     }
     // past read in place from the state cell
     for (int64_t H : { 0, 8 }) {

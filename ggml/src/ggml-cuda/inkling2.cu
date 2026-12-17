@@ -97,13 +97,12 @@ void ggml_cuda_op_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * gate
 // a thread reads cur at a token before it writes dst there and never again, so dst may be cur itself when a thread has
 // the whole sequence
 template <bool has_dyn, bool has_res>
-static __global__ void short_conv_f32(const ggml_cuda_short_conv_args a) {
-    ggml_cuda_pdl_lc();
+static __device__ __forceinline__ void short_conv_f32_impl(const ggml_cuda_short_conv_args & a, const int bx) {
     constexpr int M = GGML_CUDA_SHORT_CONV_MAX_K;
 
     const int K  = a.K;
     const int K1 = K - 1;
-    const int c  = blockIdx.x*blockDim.x + threadIdx.x;
+    const int c  = bx*blockDim.x + threadIdx.x;
 
     ggml_cuda_pdl_sync();
     if (c >= a.C) {
@@ -177,6 +176,52 @@ static __global__ void short_conv_f32(const ggml_cuda_short_conv_args a) {
             }
         }
     }
+}
+
+template <bool has_dyn, bool has_res>
+static __global__ void short_conv_f32(const ggml_cuda_short_conv_args a) {
+    ggml_cuda_pdl_lc();
+    short_conv_f32_impl<has_dyn, has_res>(a, blockIdx.x);
+}
+
+// two independent short convs in one launch: the first nbx0 blocks of x do a0, the rest a1
+template <bool has_dyn, bool has_res>
+static __global__ void short_conv_pair_f32(const ggml_cuda_short_conv_args a0, const ggml_cuda_short_conv_args a1, const int nbx0) {
+    ggml_cuda_pdl_lc();
+    if ((int) blockIdx.x < nbx0) {
+        short_conv_f32_impl<has_dyn, has_res>(a0, blockIdx.x);
+    } else {
+        short_conv_f32_impl<has_dyn, has_res>(a1, blockIdx.x - nbx0);
+    }
+}
+
+bool ggml_cuda_op_short_conv_pair(ggml_backend_cuda_context & ctx, const ggml_cuda_short_conv_args & a0, const ggml_cuda_short_conv_args & a1) {
+    const int block_size = 128;
+    const int n_runs0    = (a0.Ts + a0.run - 1)/a0.run;
+    const int n_runs1    = (a1.Ts + a1.run - 1)/a1.run;
+    if ((a0.dyn == nullptr) != (a1.dyn == nullptr) || (a0.res == nullptr) != (a1.res == nullptr) || a0.S*n_runs0 != a1.S*n_runs1 ||
+        a0.K < 2 || a0.K > GGML_CUDA_SHORT_CONV_MAX_K || a1.K < 2 || a1.K > GGML_CUDA_SHORT_CONV_MAX_K) {
+        return false;
+    }
+    const int  nbx0 = (a0.C + block_size - 1)/block_size;
+    const int  nbx1 = (a1.C + block_size - 1)/block_size;
+    const dim3 grid(nbx0 + nbx1, std::min(a0.S*n_runs0, 65535), 1);
+
+    const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
+    if (a0.dyn) {
+        if (a0.res) {
+            ggml_cuda_kernel_launch(short_conv_pair_f32<true, true>, params, a0, a1, nbx0);
+        } else {
+            ggml_cuda_kernel_launch(short_conv_pair_f32<true, false>, params, a0, a1, nbx0);
+        }
+    } else {
+        if (a0.res) {
+            ggml_cuda_kernel_launch(short_conv_pair_f32<false, true>, params, a0, a1, nbx0);
+        } else {
+            ggml_cuda_kernel_launch(short_conv_pair_f32<false, false>, params, a0, a1, nbx0);
+        }
+    }
+    return true;
 }
 
 void ggml_cuda_op_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_short_conv_args & a) {
@@ -1253,7 +1298,14 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
 
 // short conv: CONCAT(past, cur^T) -> the state store -> SSM_CONV -> RESHAPE -> [taps] -> ADD(cur) -> SCALE [-> ADD]
 // each tap: VIEW(x) -> TRANSPOSE -> CONT -> RESHAPE, [RESHAPE(dyn)], VIEW(dyn) -> MUL -> RESHAPE -> ADD
-static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+// the tensors a fused short conv reads and writes, for the checks of a pair of them
+struct ggml_cuda_short_conv_io {
+    const ggml_tensor * in[5]  = {};
+    const ggml_tensor * out[2] = {};
+};
+
+// matches the short conv at node i and fills args (and io): the number of nodes, 0 if none
+static int ggml_cuda_match_short_conv(ggml_cgraph * cgraph, int i, ggml_cuda_short_conv_args & args, ggml_cuda_short_conv_io & io) {
     // the subgraph nodes: 5 for the concat, state store and conv, 7 per tap, 3 for the adds and the scale
     constexpr int MAX_NODES = 8 + 7*GGML_CUDA_SHORT_CONV_MAX_K;
 
@@ -1508,7 +1560,7 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
         return 0;
     }
 
-    ggml_cuda_short_conv_args args = {};
+    args = {};
     args.past         = (const float *) past->data;
     args.past_s1      = past->nb[1]/sizeof(float);
     args.past_s2      = past->nb[2]/sizeof(float);
@@ -1531,9 +1583,56 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     args.S            = S;
     args.scale        = ggml_get_op_params_f32(sc, 0);
     args.bias         = ggml_get_op_params_f32(sc, 1);
+    io.in[0]  = past;
+    io.in[1]  = cur;
+    io.in[2]  = w;
+    io.in[3]  = dyn;
+    io.in[4]  = resid;
+    io.out[0] = cell;
+    io.out[1] = dst;
+    return n;
+}
 
-    ggml_cuda_op_short_conv(*cuda_ctx, args);
-    return n - 1;
+static bool ggml_cuda_fusion_short_conv_pair_disabled() {
+    static const bool disabled = getenv("GGML_CUDA_NO_SHORT_CONV_PAIR") != nullptr;
+    return disabled;
+}
+
+// a short conv, and the next one in the same launch when it follows right after (views in between) and the two do not
+// touch what the other writes (the K and V convs of an attention layer)
+static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_cuda_short_conv_args args0 = {};
+    ggml_cuda_short_conv_io   io0;
+    const int n0 = ggml_cuda_match_short_conv(cgraph, i, args0, io0);
+    if (n0 == 0) {
+        return 0;
+    }
+    int j = i + n0;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (!ggml_cuda_fusion_short_conv_pair_disabled() && j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_CONCAT) {
+        ggml_cuda_short_conv_args args1 = {};
+        ggml_cuda_short_conv_io   io1;
+        const int n1 = ggml_cuda_match_short_conv(cgraph, j, args1, io1);
+        bool ok = n1 > 0;
+        for (int a = 0; ok && a < 2; ++a) {
+            for (const ggml_tensor * t : io0.in) {
+                ok = ok && !(t && ggml_cuda_tensors_overlap(t, io1.out[a]));
+            }
+            for (const ggml_tensor * t : io1.in) {
+                ok = ok && !(t && ggml_cuda_tensors_overlap(t, io0.out[a]));
+            }
+            for (const ggml_tensor * t : io1.out) {
+                ok = ok && !ggml_cuda_tensors_overlap(t, io0.out[a]);
+            }
+        }
+        if (ok && ggml_cuda_op_short_conv_pair(*cuda_ctx, args0, args1)) {
+            return j + n1 - 1 - i;
+        }
+    }
+    ggml_cuda_op_short_conv(*cuda_ctx, args0);
+    return n0 - 1;
 }
 
 // relative-position bias: PAD (zero rows after w) -> MUL_MAT(pad, r) -> SUB(one value per column)
