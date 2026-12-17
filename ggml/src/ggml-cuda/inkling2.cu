@@ -541,6 +541,149 @@ static __global__ void loop_ctrl_up_f32(
     }
 }
 
+// the down and up kernels in one launch: the first rank*T blocks do the down part and count themselves in sync; the up
+// blocks, after them in block order, prefetch their weights and wait for the count before they read the gates. The down
+// blocks never wait and are dispatched first, so the wait always ends; the last up block resets sync to 0. The arithmetic
+// is that of loop_ctrl_down_f32 and loop_ctrl_up_f32. Blocks of block_size threads: the up part has block_size/WARP_SIZE
+// rows per block, one warp each
+struct loop_ctrl_args {
+    const float * cur;
+    const float * msg;
+    const float * wd;
+    const float * wg;
+    const float * wf;
+    float       * gate;
+    float       * dst;
+    unsigned int * sync;
+    int     n;
+    int     rank;
+    int     T;
+    int     n_up_x; // up blocks per token
+    int64_t cur_s0;
+    int64_t cur_s1;
+    int64_t msg_s0;
+    int64_t msg_s1;
+    int64_t wd_s1;
+    int64_t gate_s1;
+    int64_t wg_s1;
+    int64_t wf_s1;
+    int64_t dst_s1;
+    float   eps;
+};
+
+// a load that sees the other blocks' atomics: on AMD a volatile load may hit the non-coherent per-CU cache
+static __device__ __forceinline__ unsigned int loop_ctrl_sync_get(const unsigned int * p) {
+#ifdef GGML_USE_HIP
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return *(const volatile unsigned int *) p;
+#endif // GGML_USE_HIP
+}
+
+template <int block_size>
+static __global__ void loop_ctrl_fused_f32(const loop_ctrl_args a) {
+    ggml_cuda_pdl_lc();
+    const int b      = blockIdx.x;
+    const int tid    = threadIdx.x;
+    const int n      = a.n;
+    const int n_down = a.rank*a.T;
+
+    if (b < n_down) {
+        const int r = b % a.rank;
+        const int t = b / a.rank;
+
+        const float * xc = a.cur + t*a.cur_s1;
+        const float * xm = a.msg + t*a.msg_s1;
+        const float * wr = a.wd  + r*a.wd_s1;
+
+        if (t == 0) {
+            for (int k = tid*8; k < 2*n; k += block_size*8) {
+                ggml_cuda_prefetch_l2(wr + k);
+            }
+        }
+
+        ggml_cuda_pdl_sync();
+
+        float2 ss = make_float2(0.0f, 0.0f);
+        float2 dd = make_float2(0.0f, 0.0f);
+        for (int i = tid; i < n; i += block_size) {
+            const float c = xc[i*a.cur_s0];
+            const float m = xm[i*a.msg_s0];
+            ss.x += c*c;
+            ss.y += m*m;
+            dd.x += wr[i]*c;
+            dd.y += wr[n + i]*m;
+        }
+
+        __shared__ float2 s_ss[32];
+        __shared__ float2 s_dd[32];
+        ss = block_reduce<block_reduce_method::SUM, block_size>(ss, s_ss);
+        dd = block_reduce<block_reduce_method::SUM, block_size>(dd, s_dd);
+
+        if (tid == 0) {
+            a.gate[t*a.gate_s1 + r] = rsqrtf(ss.x/n + a.eps)*dd.x + rsqrtf(ss.y/n + a.eps)*dd.y;
+            __threadfence();
+            atomicAdd(a.sync, 1u);
+        }
+        return;
+    }
+
+    constexpr int rows = block_size/WARP_SIZE;
+    const int u    = b - n_down;
+    const int t    = u / a.n_up_x;
+    const int i    = (u % a.n_up_x)*rows + tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+
+    if (t == 0 && i < n) {
+        for (int k = lane*8; k < a.rank; k += WARP_SIZE*8) {
+            ggml_cuda_prefetch_l2(a.wg + i*a.wg_s1 + k);
+            ggml_cuda_prefetch_l2(a.wf + i*a.wf_s1 + k);
+        }
+    }
+
+    ggml_cuda_pdl_sync();
+    if (tid == 0) {
+        while (loop_ctrl_sync_get(a.sync) < (unsigned int) n_down) {
+#ifdef GGML_USE_HIP
+            __builtin_amdgcn_s_sleep(1);
+#elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+            __nanosleep(32);
+#endif // GGML_USE_HIP
+        }
+        __threadfence();
+    }
+    __syncthreads();
+
+    if (i < n) {
+        const float * gt = a.gate + t*a.gate_s1;
+        const float   c  = a.cur[t*a.cur_s1 + i*a.cur_s0];
+        const float   m  = a.msg[t*a.msg_s1 + i*a.msg_s0];
+
+        float g = 0.0f;
+        float f = 0.0f;
+        for (int k = lane; k < a.rank; k += WARP_SIZE) {
+            const float x = gt[k];
+            g += a.wg[i*a.wg_s1 + k]*x;
+            f += a.wf[i*a.wf_s1 + k]*x;
+        }
+        g = warp_reduce_sum(g);
+        f = warp_reduce_sum(f);
+
+        if (lane == 0) {
+            const float aa = __fsub_rn(c, __fmul_rn(tanhf(f), c));
+            a.dst[t*a.dst_s1 + i] = __fadd_rn(aa, __fmul_rn(tanhf(g), m));
+        }
+    }
+
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned int n_all = (unsigned int) (n_down + a.n_up_x*a.T);
+        if (atomicAdd(a.sync, 1u) == n_all - 1) {
+            atomicExch(a.sync, 0u);
+        }
+    }
+}
+
 // the strides in elements between the channels and the tokens of x, which is [n, T] or [1, n, T]
 static void loop_ctrl_strides(const ggml_tensor * x, const int64_t n, const int64_t T, int64_t & s0, int64_t & s1) {
     const int d = x->ne[0] == n && x->ne[1] == T ? 0 : 1;
@@ -565,6 +708,60 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
     loop_ctrl_strides(msg, n, T, msg_s0, msg_s1);
 
     cudaStream_t stream = ctx.stream();
+
+    // one launch, with a block counter (loop_ctrl_fused_f32); the counter is allocated outside of a graph capture
+    static const bool no_fused = getenv("GGML_CUDA_NO_LOOP_CTRL_FUSED") != nullptr;
+    bool fused = !no_fused;
+#ifndef GGML_USE_HIP
+    fused = fused && ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_VOLTA;
+#endif // GGML_USE_HIP
+    if (fused && ctx.loop_ctrl_sync == nullptr) {
+        bool capturing = false;
+#if defined(GGML_USE_HIP)
+        hipStreamCaptureStatus capture_status;
+        CUDA_CHECK(hipStreamIsCapturing(stream, &capture_status));
+        capturing = capture_status != hipStreamCaptureStatusNone;
+#elif defined(USE_CUDA_GRAPH)
+        cudaStreamCaptureStatus capture_status;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &capture_status));
+        capturing = capture_status != cudaStreamCaptureStatusNone;
+#endif // GGML_USE_HIP
+        if (!capturing) {
+            CUDA_CHECK(cudaMalloc((void **) &ctx.loop_ctrl_sync, sizeof(unsigned int)));
+            CUDA_CHECK(cudaMemsetAsync(ctx.loop_ctrl_sync, 0, sizeof(unsigned int), stream));
+        } else {
+            fused = false;
+        }
+    }
+    if (fused) {
+        constexpr int block_size = 256;
+        loop_ctrl_args a;
+        a.cur     = (const float *) cur->data;
+        a.msg     = (const float *) msg->data;
+        a.wd      = (const float *) w_down->data;
+        a.wg      = (const float *) w_gain->data;
+        a.wf      = (const float *) w_forget->data;
+        a.gate    = (float *) gate->data;
+        a.dst     = (float *) dst->data;
+        a.sync    = ctx.loop_ctrl_sync;
+        a.n       = (int) n;
+        a.rank    = (int) rank;
+        a.T       = (int) T;
+        a.n_up_x  = (int) ((n + block_size/WARP_SIZE - 1)/(block_size/WARP_SIZE));
+        a.cur_s0  = cur_s0;
+        a.cur_s1  = cur_s1;
+        a.msg_s0  = msg_s0;
+        a.msg_s1  = msg_s1;
+        a.wd_s1   = (int64_t) (w_down->nb[1]/sizeof(float));
+        a.gate_s1 = (int64_t) (gate->nb[1]/sizeof(float));
+        a.wg_s1   = (int64_t) (w_gain->nb[1]/sizeof(float));
+        a.wf_s1   = (int64_t) (w_forget->nb[1]/sizeof(float));
+        a.dst_s1  = (int64_t) (dst->nb[1]/sizeof(float));
+        a.eps     = eps;
+        const ggml_cuda_kernel_launch_params params(dim3((unsigned) (rank*T + a.n_up_x*T), 1, 1), dim3(block_size, 1, 1), 0, stream);
+        ggml_cuda_kernel_launch(loop_ctrl_fused_f32<block_size>, params, a);
+        return;
+    }
 
     {
         const int block_size = 256;

@@ -201,6 +201,9 @@ struct ggml_backend_cuda_context {
     bool                q8_1_share_filled = false;   // the copy has been made
     std::unique_ptr<ggml_cuda_pool_alloc<char>> q8_1_share_buf;
 
+    // the block counter of the one-launch loop controller (ggml_cuda_op_loop_ctrl), zero between launches
+    unsigned int * loop_ctrl_sync = nullptr;
+
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 
