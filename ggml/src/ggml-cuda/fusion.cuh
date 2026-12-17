@@ -26,6 +26,10 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
 // whether a mat-vec node can use the fused MMVQ path
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
 
+// a q8_1 copy of src1 that the MMVQ MUL_MAT after node i can share (ggml_cuda_q8_1_share_begin), made ready to be
+// filled by the caller: returns its memory, or nullptr if no such MUL_MAT follows or a shared copy is in use
+void * ggml_cuda_q8_1_share_prefill(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, const ggml_tensor * src1);
+
 // try and fuse nodes starting at node i and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
 

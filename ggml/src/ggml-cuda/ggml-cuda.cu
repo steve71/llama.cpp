@@ -2717,6 +2717,35 @@ static void ggml_cuda_q8_1_share_begin(ggml_backend_cuda_context & ctx, const gg
     }
 }
 
+void * ggml_cuda_q8_1_share_prefill(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, const ggml_tensor * src1) {
+    static const bool disabled = getenv("GGML_CUDA_NO_Q8_1_SHARE") != nullptr;
+    if (disabled || ctx.q8_1_share_src1 != nullptr || !ctx.stream_context().concurrent_events.empty()) {
+        return nullptr;
+    }
+    int last = -1;
+    constexpr int max_scan = 512;
+    for (int j = i + 1; j < cgraph->n_nodes && j <= i + max_scan; ++j) {
+        const ggml_tensor * nj = cgraph->nodes[j];
+        if (ggml_cuda_q8_1_share_candidate(nj) && nj->src[1] == src1) {
+            last = j;
+            continue;
+        }
+        if (!ggml_cuda_is_view_or_noop(nj) && ggml_cuda_tensor_writes_into(nj, src1)) {
+            break;
+        }
+    }
+    if (last < 0) {
+        return nullptr;
+    }
+    const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+    const size_t  q8_1_size   = src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
+    ctx.q8_1_share_buf    = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), q8_1_size);
+    ctx.q8_1_share_src1   = src1;
+    ctx.q8_1_share_last   = last;
+    ctx.q8_1_share_filled = true;
+    return ctx.q8_1_share_buf->get();
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 

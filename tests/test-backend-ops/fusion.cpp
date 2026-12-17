@@ -1251,6 +1251,61 @@ struct test_rms_norm_hadamard : public test_case {
     }
 };
 
+// RMS_NORM -> MUL by a weight vector, read by two MUL_MAT with quantized weights (the input of Q, K, V of a layer)
+struct test_rms_norm_mul_mat : public test_case {
+    const ggml_type type_a;
+    const std::array<int64_t, 4> ne; // of x
+    const int64_t m;                 // rows of the weights
+    const bool    v;                 // x is a view of every other row of a wider tensor
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_MUL_MAT";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_a, ne, m, v);
+    }
+
+    test_rms_norm_mul_mat(ggml_type type_a = GGML_TYPE_Q4_0, std::array<int64_t, 4> ne = {2304, 1, 1, 1}, int64_t m = 64, bool v = false)
+        : type_a(type_a), ne(ne), m(m), v(v) {}
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        ggml_tensor * x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0], v ? 2*ne[1] : ne[1], ne[2], ne[3]);
+        ggml_set_name(x, "x");
+        if (v) {
+            x = ggml_view_4d(ctx, x, ne[0], ne[1], ne[2], ne[3], 2*x->nb[1], x->nb[2], x->nb[3], 0);
+        }
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_set_name(w, "w");
+        ggml_tensor * cur = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+        ggml_set_name(cur, "norm");
+        ggml_tensor * a0 = ggml_new_tensor_2d(ctx, type_a, ne[0], m);
+        ggml_set_name(a0, "a0");
+        ggml_tensor * a1 = ggml_new_tensor_2d(ctx, type_a, ne[0], 2*m);
+        ggml_set_name(a1, "a1");
+        ggml_tensor * y0 = ggml_mul_mat(ctx, a0, cur);
+        ggml_set_name(y0, "y0");
+        ggml_tensor * y1 = ggml_mul_mat(ctx, a1, cur);
+        ggml_set_name(y1, "out");
+        verify = { cur, y0, y1 };
+        if (gf) {
+            ggml_build_forward_expand(gf, y0);
+        }
+        return y1;
+    }
+};
+
 // two SET_ROWS into two caches one after the other, as the K and V cache writes of a layer
 struct test_set_rows_pair : public test_case {
     const ggml_type type_dst;
@@ -4977,6 +5032,16 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
 
+    for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K }) {
+        for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{ {2304, 1, 1, 1}, {2304, 2, 1, 1}, {2304, 5, 1, 1}, {256, 3, 1, 1}, {4096, 1, 1, 1}, {64, 2, 1, 1} }) {
+            if (ne[0] % ggml_blck_size(type_a) != 0) {
+                continue;
+            }
+            for (bool v : { false, true }) {
+                test_cases.emplace_back(new test_rms_norm_mul_mat(type_a, ne, 64, v));
+            }
+        }
+    }
     for (ggml_type type_dst : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL, GGML_TYPE_F16 }) {
         for (ggml_type type_idx : { GGML_TYPE_I64, GGML_TYPE_I32 }) {
             test_cases.emplace_back(new test_set_rows_pair(type_dst, type_idx, { 1024, 64, 1, 1 }, 2, false, false));

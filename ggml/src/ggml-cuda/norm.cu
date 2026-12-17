@@ -601,6 +601,152 @@ static __global__ void l2_clip_fwht_f32(
     }
 }
 
+// rms_norm_f32 with do_vec and do_multiply (the same arithmetic) that also writes y as quantize_q8_1 would: 8
+// threads hold the 32 values of a q8_1 block. ncols is a multiple of QK8_1, the rows of y have row_blocks blocks
+template <int block_size, int vpt>
+static __global__ void rms_norm_mul_q8_1_f32(
+        const float * x, const float * mul, float * dst, block_q8_1 * y, const int ncols, const int nchannels, const int nsamples,
+        const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, const int row_blocks) {
+    ggml_cuda_pdl_lc();
+    const int nrows = gridDim.x;
+    const int row   = blockIdx.x;
+    const int tid   = threadIdx.x;
+
+    extern __shared__ float s_sum[];
+
+    ggml_cuda_pdl_sync();
+
+    const int      ncols4 = ncols / 4;
+    const int      ny4    = row_blocks * (QK8_1/4);
+    const float4 * mul4   = (const float4 *) mul;
+
+    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
+        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
+            const float * xc   = x + sample*stride_sample + channel*stride_channel + row*stride_row;
+            const int64_t orow = (int64_t) (sample*nchannels + channel)*nrows + row;
+            float      * dstc  = dst + orow*ncols;
+            block_q8_1 * yr    = y + orow*row_blocks;
+
+            float4 xs[vpt];
+            float  tmp = 0.0f;
+
+#pragma unroll
+            for (int k = 0; k < vpt; k++) {
+                const int i = tid + k*block_size;
+                if (i < ncols4) {
+                    xs[k] = rms_norm_load4(xc, i);
+                    tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
+                }
+            }
+            tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+            const float scale = rsqrtf(tmp / ncols + eps);
+
+#pragma unroll
+            for (int k = 0; k < vpt; k++) {
+                const int i = tid + k*block_size;
+                float4 r = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (i < ncols4) {
+                    r = make_float4(scale*xs[k].x, scale*xs[k].y, scale*xs[k].z, scale*xs[k].w);
+                    const float4 m = mul4[i];
+                    r.x *= m.x;
+                    r.y *= m.y;
+                    r.z *= m.z;
+                    r.w *= m.w;
+                    rms_norm_store4(dstc, i, r);
+                }
+
+                // all threads take part: ncols is a multiple of QK8_1, so the 8 threads of a block are all in or all out
+                float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+                amax = warp_reduce_max<QK8_1/4>(amax);
+                const float d = amax / 127.0f;
+                int8_t q[4] = { 0, 0, 0, 0 };
+                if (amax != 0.0f) {
+                    q[0] = roundf(r.x / d);
+                    q[1] = roundf(r.y / d);
+                    q[2] = roundf(r.z / d);
+                    q[3] = roundf(r.w / d);
+                }
+                const int sum = warp_reduce_sum<QK8_1/4>((int) q[0] + (int) q[1] + (int) q[2] + (int) q[3]);
+                if (i < ncols4) {
+                    block_q8_1 & b = yr[i / (QK8_1/4)];
+                    ggml_cuda_memcpy_1<4>(b.qs + 4*(i % (QK8_1/4)), q);
+                    if (i % (QK8_1/4) == 0) {
+                        b.ds = make_half2(d, d * sum);
+                    }
+                }
+            }
+
+            // the padding of the rows of y: blocks of zeros, as quantize_q8_1 writes for them
+            for (int i = ncols4 + tid; i < ny4; i += block_size) {
+                block_q8_1 & b = yr[i / (QK8_1/4)];
+                const int zero = 0;
+                ggml_cuda_memcpy_1<4>(b.qs + 4*(i % (QK8_1/4)), &zero);
+                if (i % (QK8_1/4) == 0) {
+                    b.ds = make_half2(0.0f, 0.0f);
+                }
+            }
+        }
+    }
+}
+
+bool ggml_cuda_op_rms_norm_mul_q8_1_supported(const ggml_tensor * rms_norm, const ggml_tensor * mul) {
+    const ggml_tensor * x = rms_norm->src[0];
+    const ggml_tensor * w = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+    const int64_t ncols = x->ne[0];
+    return mul->src[0] == rms_norm && x->type == GGML_TYPE_F32 && rms_norm->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
+        w->type == GGML_TYPE_F32 && ggml_are_same_shape(rms_norm, mul) && ggml_is_contiguous(mul) &&
+        w->ne[0] == ncols && ggml_nelements(w) == ncols && ggml_is_contiguous(w) && ggml_cuda_is_aligned(w, 16) &&
+        x->nb[0] == sizeof(float) && ggml_cuda_is_aligned(x, 16) && x->nb[1] % 16 == 0 && x->nb[2] % 16 == 0 && x->nb[3] % 16 == 0 &&
+        ((uintptr_t) mul->data % 16) == 0 && ncols % QK8_1 == 0 && ncols/4 <= 4096 &&
+        x->ne[2] <= UINT16_MAX && x->ne[3] <= UINT16_MAX;
+}
+
+void ggml_cuda_op_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul, void * q8_1) {
+    const ggml_tensor * x = rms_norm->src[0];
+    const ggml_tensor * w = mul->src[1];
+    GGML_TENSOR_LOCALS(int64_t, ne0, x, ne);
+    GGML_TENSOR_LOCALS(size_t,  nb0, x, nb);
+
+    float eps;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+
+    const int row_blocks = GGML_PAD(ne00, MATRIX_ROW_PADDING) / QK8_1;
+    const dim3 blocks_num(ne01, ne02, ne03);
+
+    const float * x_d = (const float *) x->data;
+    const float * w_d = (const float *) w->data;
+    float       * d_d = (float *) mul->data;
+    block_q8_1  * y_d = (block_q8_1 *) q8_1;
+    const int64_t s01 = nb01/sizeof(float);
+    const int64_t s02 = nb02/sizeof(float);
+    const int64_t s03 = nb03/sizeof(float);
+
+#define RMS_NORM_Q8_1_LAUNCH(BLOCK_SIZE, VPT) \
+    do { \
+        const dim3 block_dims(BLOCK_SIZE, 1, 1); \
+        const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float) : 0, ctx.stream() }; \
+        ggml_cuda_kernel_launch(rms_norm_mul_q8_1_f32<BLOCK_SIZE, VPT>, launch_params, \
+            x_d, w_d, d_d, y_d, (int) ne00, (int) ne02, (int) ne03, s01, s02, s03, eps, row_blocks); \
+    } while (0)
+
+    // the block sizes of rms_norm_f32_dispatch, so that the sums are the same
+    const int n4 = ne00 / 4;
+    if (n4 <= 32) {
+        RMS_NORM_Q8_1_LAUNCH(32,   1);
+    } else if (n4 <= 128) {
+        RMS_NORM_Q8_1_LAUNCH(128,  1);
+    } else if (n4 <= 256) {
+        RMS_NORM_Q8_1_LAUNCH(256,  1);
+    } else if (n4 <= 512) {
+        RMS_NORM_Q8_1_LAUNCH(512,  1);
+    } else if (n4 <= 1024) {
+        RMS_NORM_Q8_1_LAUNCH(1024, 1);
+    } else {
+        RMS_NORM_Q8_1_LAUNCH(1024, 4);
+    }
+#undef RMS_NORM_Q8_1_LAUNCH
+}
+
 // rms_norm_f32 without weight with block_size == warp size and ncols == N, then the FWHT of fwht_cuda<R> of each R
 // columns of each row (R divides N)
 template <int N, int R>
