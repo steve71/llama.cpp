@@ -601,6 +601,83 @@ static __global__ void l2_clip_fwht_f32(
     }
 }
 
+// rms_norm_f32 without weight with block_size == warp size and ncols == N, then the FWHT of fwht_cuda<R> of each R
+// columns of each row (R divides N)
+template <int N, int R>
+static __global__ void rms_norm_fwht_f32(
+        const float * x, float * dst, float * rot, const int nchannels, const int nsamples,
+        const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, const float rot_scale) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int el_w      = N / warp_size > 0 ? N / warp_size : 1;
+    if constexpr (N % warp_size != 0 || R % warp_size != 0 || N % R != 0) {
+        return; // the host does not launch this shape (ggml_cuda_op_rms_norm_fwht)
+    }
+
+    ggml_cuda_pdl_lc();
+    const int nrows = gridDim.x;
+    const int row   = blockIdx.x;
+    const int lane  = threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+
+    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
+        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
+            const float * xc   = x + sample*stride_sample + channel*stride_channel + row*stride_row;
+            const int64_t orow = ((int64_t) (sample*nchannels + channel)*nrows + row)*N;
+
+            float xi[el_w];
+            float tmp = 0.0f;
+#pragma unroll
+            for (int i = 0; i < el_w; ++i) {
+                xi[i] = xc[lane + i*warp_size];
+                tmp += xi[i] * xi[i];
+            }
+
+            tmp = warp_reduce_sum<warp_size>(tmp);
+
+            const float mean  = tmp / N;
+            const float scale = rsqrtf(mean + eps);
+
+            float reg[el_w];
+#pragma unroll
+            for (int i = 0; i < el_w; ++i) {
+                const float di = scale * xi[i];
+                dst[orow + lane + i*warp_size] = di;
+                reg[i] = di * rot_scale;
+            }
+
+#pragma unroll
+            for (int h = 1; h < warp_size; h *= 2) {
+#pragma unroll
+                for (int j = 0; j < el_w; j++) {
+                    const float val  = reg[j];
+                    const float val2 = ggml_cuda_shfl_xor(val, h, warp_size);
+                    reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
+                }
+            }
+#pragma unroll
+            for (int h = warp_size; h < R; h *= 2) {
+                const int step = h / warp_size;
+#pragma unroll
+                for (int j = 0; j < el_w; j += 2 * step) {
+#pragma unroll
+                    for (int k = 0; k < step; k++) {
+                        const float a = reg[j + k];
+                        const float b = reg[j + k + step];
+                        reg[j + k]        = a + b;
+                        reg[j + k + step] = a - b;
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int i = 0; i < el_w; ++i) {
+                rot[orow + lane + i*warp_size] = reg[i];
+            }
+        }
+    }
+}
+
 template <int N>
 static void l2_clip_fwht_f32_cuda(bool has_w, bool has_f, const dim3 & blocks_num, cudaStream_t stream,
         const float * x, const float * w, const float * f, float * dst, float * rot, const int nchannels, const int nsamples,
@@ -946,6 +1023,48 @@ void ggml_cuda_op_l2_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x
         l2_clip_f32_cuda<false, true >(x_d, w_d, f_d, d_d, ne00, ne01, ne02, ne03, s01, s02, s03, ws1, ws2, ws3, fs2, fs3, eps, s, b, stream);
     } else {
         l2_clip_f32_cuda<false, false>(x_d, w_d, f_d, d_d, ne00, ne01, ne02, ne03, s01, s02, s03, ws1, ws2, ws3, fs2, fs3, eps, s, b, stream);
+    }
+}
+
+bool ggml_cuda_op_rms_norm_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * x, ggml_tensor * dst, ggml_tensor * rot) {
+    GGML_TENSOR_LOCALS(int64_t, ne0, x, ne);
+    GGML_TENSOR_LOCALS(size_t,  nb0, x, nb);
+
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    if (x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || !ggml_is_contiguous(dst) ||
+        !ggml_are_same_shape(x, dst) || rot->type != GGML_TYPE_F32 || !ggml_is_contiguous(rot) ||
+        ggml_nelements(rot) != ggml_nelements(dst) || ne00 % rot->ne[0] != 0 || rot->ne[0] % warp_size != 0) {
+        return false;
+    }
+    const int64_t nr = rot->ne[0];
+
+    float eps;
+    memcpy(&eps, dst->op_params, sizeof(float));
+    const float rs = 1 / sqrtf(nr); // the scale of ggml_cuda_op_fwht
+
+    const float * x_d = (const float *) x->data;
+    float       * d_d = (float *) dst->data;
+    float       * r_d = (float *) rot->data;
+
+    const int64_t s01 = nb01/sizeof(float);
+    const int64_t s02 = nb02/sizeof(float);
+    const int64_t s03 = nb03/sizeof(float);
+
+    const dim3 blocks_num(ne01, MIN(ne02, UINT16_MAX), MIN(ne03, UINT16_MAX));
+    const ggml_cuda_kernel_launch_params params(blocks_num, dim3(warp_size, 1, 1), 0, ctx.stream());
+
+    switch (ne00*1000 + nr) {
+        case 32032: ggml_cuda_kernel_launch(rms_norm_fwht_f32<32, 32>, params, x_d, d_d, r_d, ne02, ne03, s01, s02, s03, eps, rs); return true;
+        case 64032: ggml_cuda_kernel_launch(rms_norm_fwht_f32<64, 32>, params, x_d, d_d, r_d, ne02, ne03, s01, s02, s03, eps, rs); return true;
+        case 64064: ggml_cuda_kernel_launch(rms_norm_fwht_f32<64, 64>, params, x_d, d_d, r_d, ne02, ne03, s01, s02, s03, eps, rs); return true;
+        case 128032: ggml_cuda_kernel_launch(rms_norm_fwht_f32<128, 32>, params, x_d, d_d, r_d, ne02, ne03, s01, s02, s03, eps, rs); return true;
+        case 128064: ggml_cuda_kernel_launch(rms_norm_fwht_f32<128, 64>, params, x_d, d_d, r_d, ne02, ne03, s01, s02, s03, eps, rs); return true;
+        case 128128: ggml_cuda_kernel_launch(rms_norm_fwht_f32<128, 128>, params, x_d, d_d, r_d, ne02, ne03, s01, s02, s03, eps, rs); return true;
+        case 256032: ggml_cuda_kernel_launch(rms_norm_fwht_f32<256, 32>, params, x_d, d_d, r_d, ne02, ne03, s01, s02, s03, eps, rs); return true;
+        case 256064: ggml_cuda_kernel_launch(rms_norm_fwht_f32<256, 64>, params, x_d, d_d, r_d, ne02, ne03, s01, s02, s03, eps, rs); return true;
+        case 256128: ggml_cuda_kernel_launch(rms_norm_fwht_f32<256, 128>, params, x_d, d_d, r_d, ne02, ne03, s01, s02, s03, eps, rs); return true;
+        case 256256: ggml_cuda_kernel_launch(rms_norm_fwht_f32<256, 256>, params, x_d, d_d, r_d, ne02, ne03, s01, s02, s03, eps, rs); return true;
+        default: return false;
     }
 }
 

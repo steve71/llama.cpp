@@ -1200,6 +1200,57 @@ struct test_l2_clip : public test_case {
     }
 };
 
+// RMS_NORM of rows (views of a wider tensor), then a Hadamard MUL_MAT (GGML_HINT_SRC0_IS_HADAMARD): the V of Inkling 2
+struct test_rms_norm_hadamard : public test_case {
+    const std::array<int64_t, 4> ne;
+    const bool    view; // the rows are a view of every other row of a wider tensor
+    const int64_t nr;   // the length of the rotated rows, dividing ne[0]
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_HADAMARD";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, view, nr);
+    }
+
+    test_rms_norm_hadamard(std::array<int64_t, 4> ne = {128, 8, 1, 1}, bool view = false, int64_t nr = 128)
+        : ne(ne), view(view), nr(nr) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0], view ? 2*ne[1] : ne[1], ne[2], ne[3]);
+        ggml_set_name(a, "a");
+        ggml_tensor * x = view ? ggml_view_4d(ctx, a, ne[0], ne[1], ne[2], ne[3], 2*a->nb[1], a->nb[2], a->nb[3], 0) : a;
+        ggml_tensor * cur = ggml_rms_norm(ctx, x, 1e-6f);
+        ggml_tensor * h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nr, nr);
+        ggml_set_name(h, "h");
+        cur = ggml_mul_mat(ctx, h, ggml_reshape_2d(ctx, cur, nr, ggml_nelements(cur)/nr));
+        ggml_mul_mat_set_hint(cur, GGML_HINT_SRC0_IS_HADAMARD);
+        ggml_set_name(cur, "out");
+        return cur;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "h") == 0) {
+                const int64_t n = t->ne[0];
+                std::vector<float> data(n*n);
+                for (int64_t r = 0; r < n; r++) {
+                    for (int64_t c = 0; c < n; c++) {
+                        data[r*n + c] = (__builtin_popcountll(r & c) % 2 == 0 ? 1.0f : -1.0f) / sqrtf((float) n);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+                continue;
+            }
+            init_tensor_uniform(t, -4.0f, 4.0f);
+        }
+    }
+};
+
 // the relative-position bias of Inkling 2: w padded with zero rows, times r, minus one sink value per column
 struct test_rel_bias : public test_case {
     const int64_t K;
@@ -4097,6 +4148,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                 test_cases.emplace_back(new test_l2_clip(ne, with_w, with_f, ne[0] == 16 ? 8.0f : 22.6f));
             }
             // with the Hadamard rotation after it, of the head sizes the fusion handles and one it does not
+            if (!with_w && !with_f) {
+                for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{ {128, 8, 1, 1}, {128, 8, 3, 1}, {64, 4, 2, 2}, {16, 4, 3, 1} }) {
+                    for (bool view : { false, true }) {
+                        for (int64_t nr : { ne[0], ne[0]/2 }) {
+                            test_cases.emplace_back(new test_rms_norm_hadamard(ne, view, nr));
+                        }
+                    }
+                }
+            }
             for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{ {128, 24, 1, 1}, {128, 8, 3, 1}, {64, 6, 2, 1}, {256, 3, 1, 1}, {16, 24, 3, 1} }) {
                 test_cases.emplace_back(new test_l2_clip(ne, with_w, with_f, ne[0] == 16 ? 8.0f : 22.6f, true));
             }
