@@ -122,20 +122,37 @@ static __device__ __forceinline__ void short_conv_f32_impl(const ggml_cuda_short
         const int t1 = min(t0 + a.run, a.Ts);
 
         const float * pc = a.past + c*a.past_s1 + s*a.past_s2;
-        const float * xc = a.cur + (int64_t) s*a.Ts*a.C + c;
+
+        // cur at token ts of sequence s: read, or the weighted sum of the experts as moe_weighted_reduction_f32 does it
+        const auto load_cur = [&](const int ts) -> float {
+            const int64_t t = (int64_t) s*a.Ts + ts;
+            if (a.red_x == nullptr) {
+                return a.cur[t*a.C + c];
+            }
+            const int64_t row0 = t*a.red_n;
+            float sum = (a.red_x[row0*a.C + c] * (a.red_scale ? a.red_scale[row0] : 1.0f)) * a.red_w[row0];
+            for (int e = 1; e < a.red_n; ++e) {
+                const int64_t row = row0 + e;
+                sum += (a.red_x[row*a.C + c] * (a.red_scale ? a.red_scale[row] : 1.0f)) * a.red_w[row];
+            }
+            return sum;
+        };
 
         // x[M - K + k] is column ts + k of [past; cur^T]
         float x[M];
 #pragma unroll
         for (int m = 0; m < M - 1; ++m) {
             const int j = t0 + m - (M - K);
-            x[m] = j < 0 ? 0.0f : j < K1 ? pc[j] : xc[(int64_t) (j - K1)*a.C];
+            x[m] = j < 0 ? 0.0f : j < K1 ? pc[j] : load_cur(j - K1);
         }
 
         for (int ts = t0; ts < t1; ++ts) {
             const int64_t t = (int64_t) s*a.Ts + ts;
 
-            x[M - 1] = xc[(int64_t) ts*a.C];
+            x[M - 1] = load_cur(ts);
+            if (a.cur_out) {
+                a.cur_out[t*a.C + c] = x[M - 1]; // before dst, which may be cur in place
+            }
 
             float y = 0.0f;
 #pragma unroll
@@ -1591,6 +1608,46 @@ static int ggml_cuda_match_short_conv(ggml_cgraph * cgraph, int i, ggml_cuda_sho
     io.out[0] = cell;
     io.out[1] = dst;
     return n;
+}
+
+// the weighted sum of the experts of a MoE (ggml_cuda_match_moe_weighted_reduction) [-> views] -> a short conv of it, in
+// the short conv kernel (the FFN output conv of Inkling 2). match is that of node i
+static int ggml_cuda_try_fuse_moe_reduction_short_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,
+        const ggml_cuda_moe_weighted_reduction_match & match) {
+    static const bool disabled = getenv("GGML_CUDA_NO_MOE_REDUCTION_SHORT_CONV") != nullptr;
+    if (disabled) {
+        return 0;
+    }
+    int j = i + match.node_count;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_CONCAT) {
+        return 0;
+    }
+    ggml_cuda_short_conv_args args = {};
+    ggml_cuda_short_conv_io   io;
+    const int n = ggml_cuda_match_short_conv(cgraph, j, args, io);
+    const ggml_tensor * red = match.dst;
+    if (n == 0 || io.in[1] != red || !ggml_is_contiguous(red) || red->ne[0] != args.C ||
+        match.experts->ne[0] != args.C || ggml_nelements(match.experts) != args.C*match.experts->ne[1]*args.Ts*args.S) {
+        return 0;
+    }
+    // the kernel reads the experts, weights and scale of any channel while it writes the outputs
+    for (const ggml_tensor * t : { match.experts, match.expert_scale, match.weights }) {
+        for (const ggml_tensor * o : { io.out[0], io.out[1], (const ggml_tensor *) red }) {
+            if (t && ggml_cuda_tensors_overlap(t, o)) {
+                return 0;
+            }
+        }
+    }
+    args.red_x     = (const float *) match.experts->data;
+    args.red_scale = match.expert_scale ? (const float *) match.expert_scale->data : nullptr;
+    args.red_w     = (const float *) match.weights->data;
+    args.red_n     = (int) match.experts->ne[1];
+    args.cur_out   = (float *) red->data;
+    ggml_cuda_op_short_conv(*cuda_ctx, args);
+    return j + n - 1 - i;
 }
 
 static bool ggml_cuda_fusion_short_conv_pair_disabled() {

@@ -1591,14 +1591,15 @@ struct test_short_conv : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     const bool pair; // two independent convs one after the other, as the K and V convs of an attention layer
+    const int  moe;  // > 0: the conv input is the weighted sum of moe experts, as the FFN output conv of Inkling 2 (< 0: with expert scales)
 
     std::string vars() override {
-        return VARS_TO_STR9(C, Ts, S, H, n_slots, res, K, in_place, pair);
+        return VARS_TO_STR10(C, Ts, S, H, n_slots, res, K, in_place, pair, moe);
     }
 
     test_short_conv(int64_t C = 1024, int64_t Ts = 1, int64_t S = 1, int64_t H = 0, int64_t n_slots = 0, bool res = false, int64_t K = 4,
-            bool in_place = false, bool pair = false)
-        : C(C), Ts(Ts), S(S), H(H), n_slots(n_slots), res(res), K(K), in_place(in_place), pair(pair) {}
+            bool in_place = false, bool pair = false, int moe = 0)
+        : C(C), Ts(Ts), S(S), H(H), n_slots(n_slots), res(res), K(K), in_place(in_place), pair(pair), moe(moe) {}
 
     // the inputs only: the rollback windows are an overlapping view
     void initialize_tensors(ggml_context * ctx) override {
@@ -1620,6 +1621,22 @@ struct test_short_conv : public test_case {
         ggml_tensor * dyns[2] = {};
         for (int c = 0; c < n_chain; ++c) {
             curs[c] = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T), 0.5f);
+            if (moe) {
+                const int     n_used  = std::abs(moe);
+                ggml_tensor * experts = ggml_scale(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, n_used, T), 0.5f);
+                ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, T);
+                ggml_tensor * wtd     = experts;
+                if (moe < 0) {
+                    wtd = ggml_mul(ctx, wtd, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, T));
+                }
+                wtd = ggml_mul(ctx, wtd, weights);
+                ggml_tensor * sum = nullptr;
+                for (int e = 0; e < n_used; ++e) {
+                    ggml_tensor * v = ggml_view_2d(ctx, wtd, C, T, wtd->nb[2], e*wtd->nb[1]);
+                    sum = sum ? ggml_add(ctx, sum, v) : v;
+                }
+                curs[c] = sum;
+            }
             if (gf && pair) {
                 ggml_build_forward_expand(gf, curs[c]);
             }
@@ -4488,6 +4505,16 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_short_conv(256, 5, 2, 4, 0, true, K));
         test_cases.emplace_back(new test_short_conv(256, 3, 1, 0, 6, false, K));
     }
+    // the input is the weighted sum of the experts of a MoE
+    for (int moe : { 2, 4, -3 }) {
+        for (int64_t Ts : { 1, 3 }) {
+            for (bool in_place : { false, true }) {
+                test_cases.emplace_back(new test_short_conv(1024, Ts, 1, 0, 0, true, 4, in_place, false, moe));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_short_conv(256, 5, 2, 4, 0, true, 4, false, false, 4));
+    test_cases.emplace_back(new test_short_conv(1024, 3, 1, 0, 4, true, 4, false, false, 4));
     // two convs in one launch (the K and V convs of an attention layer)
     test_cases.emplace_back(new test_short_conv(256, 5, 2, 4, 0, true, 3, false, true));
     for (int64_t Ts : { 1, 3 }) {

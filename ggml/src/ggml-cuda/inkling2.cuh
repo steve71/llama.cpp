@@ -59,6 +59,13 @@ struct ggml_cuda_short_conv_args {
     int           S;
     float         scale;
     float         bias;
+    // cur computed here as the weighted sum of the experts of a MoE (moe_weighted_reduction_f32) and written to cur_out:
+    // cur[t] = sum_e (red_x[t*red_n + e]*red_scale[t*red_n + e])*red_w[t*red_n + e], red_x rows of C, red_scale optional
+    const float * red_x     = nullptr;
+    const float * red_scale = nullptr;
+    const float * red_w     = nullptr;
+    int           red_n     = 0;
+    float       * cur_out   = nullptr;
 };
 
 void ggml_cuda_op_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_short_conv_args & args);
