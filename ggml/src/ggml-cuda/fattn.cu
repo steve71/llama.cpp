@@ -917,6 +917,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (volta_mma_available(cc) || turing_mma_available(cc)) {
             return Q->ne[1] >= 64 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_TILE;
         }
+        // on AMD the WMMA kernel is ~10% faster for Inkling 2 prefill, but less exact: KL vs a reference 0.0129 instead of 0.0119
+        static const bool bias_wmma = [] {
+            const char * env = getenv("GGML_CUDA_FA_BIAS_WMMA");
+            return env != nullptr && atoi(env) != 0;
+        }();
+        if (!bias_wmma) {
+            return BEST_FATTN_KERNEL_TILE;
+        }
     }
 
     if (mask && mask->ne[2] != 1) {
