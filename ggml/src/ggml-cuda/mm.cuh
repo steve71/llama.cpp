@@ -2,6 +2,8 @@
 
 #include "common-context.cuh"
 
+#define GGML_CUDA_MMVQ_MULTI_MAX 4
+
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr; // F32, or BF16 for a BF16 result in MMVQ and MMVF without ids (e.g. the residual)
     const ggml_tensor * gate = nullptr;
@@ -14,6 +16,10 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    // MMVQ only: more MUL_MAT with the same src1 and weights of the same type and row size, in the same launch
+    int multi_n = 0;
+    const ggml_tensor * multi_src0[GGML_CUDA_MMVQ_MULTI_MAX] = {};
+    ggml_tensor * multi_dst[GGML_CUDA_MMVQ_MULTI_MAX] = {};
 };
 
 struct ggml_cuda_mm_fusion_args_device {
@@ -29,6 +35,12 @@ struct ggml_cuda_mm_fusion_args_device {
     void * shared_dst = nullptr; // of the type of dst
     uint32_t shared_stride_col_dst = 0;
     ggml_type x_bias_type = GGML_TYPE_F32;
+    // grid row y > 0 computes multi_x[y - 1] into multi_dst[y - 1]; multi_nrows[0] is the row count of the first
+    int multi_n = 0;
+    const void * multi_x[GGML_CUDA_MMVQ_MULTI_MAX] = {};
+    float * multi_dst[GGML_CUDA_MMVQ_MULTI_MAX] = {};
+    uint32_t multi_stride_col_dst[GGML_CUDA_MMVQ_MULTI_MAX] = {};
+    uint32_t multi_nrows[GGML_CUDA_MMVQ_MULTI_MAX + 1] = {};
 };
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
