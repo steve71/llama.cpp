@@ -588,8 +588,12 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
 // the dot product is full FP32 in k order, while the unfused MUL_MAT may use TF32 in cuBLAS, so the result is not bit-identical
 static constexpr int REL_BIAS_COLS = 8;
 
+// clip: r is computed here from rows of K values of cx (K <= WARP_SIZE) as l2_clip_f32 does it with a weight cw before the
+// L2 norm and SCALE (cs, cb) after it, one warp per row
+template <bool clip>
 static __global__ void rel_bias_f32(const float * w, const float * r, const float * s, float * dst,
-        const int K, const int nrows_w, const int nrows, const int64_t ncols) {
+        const int K, const int nrows_w, const int nrows, const int64_t ncols,
+        const float * cx, const float * cw, const int cw_rows, const int cx_rows, const float ceps, const float cs, const float cb) {
     __shared__ float r_tile[REL_BIAS_COLS][GGML_CUDA_REL_BIAS_MAX_K];
     __shared__ float s_tile[REL_BIAS_COLS];
 
@@ -607,8 +611,25 @@ static __global__ void rel_bias_f32(const float * w, const float * r, const floa
         const int nc = (int) min((int64_t) REL_BIAS_COLS, ncols - c0);
 
         __syncthreads();
-        for (int t = threadIdx.x; t < nc*K; t += blockDim.x) {
-            r_tile[t/K][t%K] = r[c0*K + t];
+        if constexpr (clip) {
+            const int lane = threadIdx.x % WARP_SIZE;
+            for (int c = threadIdx.x / WARP_SIZE; c < nc; c += blockDim.x / WARP_SIZE) {
+                const float * cwr = cw + (cw_rows == 1 ? 0 : ((c0 + c) % cx_rows)*K);
+                const float xi = lane < K ? cx[(c0 + c)*K + lane]*cwr[lane] : 0.0f;
+                float tmp = 0.0f;
+                if (lane < K) {
+                    tmp += xi * xi;
+                }
+                tmp = warp_reduce_sum(tmp);
+                const float l2 = rsqrtf(fmaxf(tmp, ceps * ceps));
+                if (lane < K) {
+                    r_tile[c][lane] = cs*(l2*xi) + cb;
+                }
+            }
+        } else {
+            for (int t = threadIdx.x; t < nc*K; t += blockDim.x) {
+                r_tile[t/K][t%K] = r[c0*K + t];
+            }
         }
         for (int t = threadIdx.x; t < nc; t += blockDim.x) {
             s_tile[t] = s[c0 + t];
@@ -632,7 +653,7 @@ static __global__ void rel_bias_f32(const float * w, const float * r, const floa
 }
 
 void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * r, const ggml_tensor * s,
-        ggml_tensor * dst) {
+        ggml_tensor * dst, const ggml_cuda_rel_bias_clip * clip) {
     GGML_ASSERT(w->type == GGML_TYPE_F32 && r->type == GGML_TYPE_F32 && s->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_contiguous(w) && ggml_is_contiguous(r) && ggml_is_contiguous(s) && ggml_is_contiguous(dst));
 
@@ -647,8 +668,16 @@ void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     const dim3 grid((nrows + block_size - 1)/block_size, (unsigned) std::min<int64_t>((ncols + REL_BIAS_COLS - 1)/REL_BIAS_COLS, nsm), 1);
 
     const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
-    ggml_cuda_kernel_launch(rel_bias_f32, params,
-            (const float *) w->data, (const float *) r->data, (const float *) s->data, (float *) dst->data, K, (int) w->ne[1], nrows, ncols);
+    if (clip) {
+        GGML_ASSERT(K <= WARP_SIZE);
+        ggml_cuda_kernel_launch(rel_bias_f32<true>, params,
+                (const float *) w->data, (const float *) nullptr, (const float *) s->data, (float *) dst->data, K, (int) w->ne[1], nrows, ncols,
+                clip->x, clip->w, clip->w_rows, clip->x_rows, clip->eps, clip->scale, clip->bias);
+    } else {
+        ggml_cuda_kernel_launch(rel_bias_f32<false>, params,
+                (const float *) w->data, (const float *) r->data, (const float *) s->data, (float *) dst->data, K, (int) w->ne[1], nrows, ncols,
+                (const float *) nullptr, (const float *) nullptr, 0, 1, 0.0f, 0.0f, 0.0f);
+    }
 }
 
 // a dimension of src broadcasts to dst if it is 1 or equal
@@ -947,6 +976,9 @@ static bool ggml_cuda_fusion_l2_clip_fwht_disabled() {
 }
 
 // [MUL by a per-column weight] -> L2_NORM -> SCALE [-> MUL by a per-channel/sample factor] [-> views -> FWHT MUL_MAT]
+static int ggml_cuda_try_fuse_l2_clip_rel_bias(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,
+        const ggml_tensor * x, const ggml_tensor * cw, const ggml_tensor * l2, const ggml_tensor * sc, const ggml_tensor * rc);
+
 static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     const ggml_tensor * node  = cgraph->nodes[i];
     const bool          has_w = node->op == GGML_OP_MUL;
@@ -1013,6 +1045,11 @@ static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml
             }
         }
 
+        if (!has_f && n == 3) {
+            if (int m = ggml_cuda_try_fuse_l2_clip_rel_bias(cuda_ctx, cgraph, i, x, w, l2, sc, dst)) {
+                return m;
+            }
+        }
         ggml_cuda_op_l2_clip(*cuda_ctx, x, w, l2, sc, f, dst);
         return n - 1;
     }
@@ -1746,46 +1783,153 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
 }
 
 // relative-position bias: PAD (zero rows after w) -> MUL_MAT(pad, r) -> SUB(one value per column)
-static int ggml_cuda_try_fuse_rel_bias(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    static constexpr ggml_op ops[] = { GGML_OP_PAD, GGML_OP_MUL_MAT, GGML_OP_SUB };
-    const int out = i + 2;
-    if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops, &out, 1)) {
-        return 0;
+// the checks of ggml_cuda_try_fuse_rel_bias except the fusion of the nodes, and the operands
+// read_r false: the kernel computes r itself (ggml_cuda_rel_bias_clip), so r may overlap dst
+static bool ggml_cuda_match_rel_bias(const ggml_cgraph * cgraph, int i, const ggml_tensor *& w, const ggml_tensor *& r,
+        const ggml_tensor *& s, ggml_tensor *& dst, const bool read_r = true) {
+    if (i + 3 > cgraph->n_nodes) {
+        return false;
     }
-
     const ggml_tensor * pad = cgraph->nodes[i];
     const ggml_tensor * mm  = cgraph->nodes[i + 1];
-    ggml_tensor *       dst = cgraph->nodes[i + 2];
-    const ggml_tensor * w   = pad->src[0];
-    const ggml_tensor * r   = mm->src[1];
-    const ggml_tensor * s   = dst->src[1];
+    dst = cgraph->nodes[i + 2];
+    if (pad->op != GGML_OP_PAD || mm->op != GGML_OP_MUL_MAT || dst->op != GGML_OP_SUB) {
+        return false;
+    }
+    w = pad->src[0];
+    r = mm->src[1];
+    s = dst->src[1];
 
     // accept only zero rows after w (rp1 >= 0, every other value 0); op params: lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3, circular
     for (int p = 0; p < 9; ++p) {
         const int32_t v = ggml_get_op_params_i32(pad, p);
         if (p == 3 ? v < 0 : v != 0) {
-            return 0;
+            return false;
         }
     }
     // the chain must be pad -> mm -> dst with r and s from outside it, because the kernel never writes the PAD or MUL_MAT results
     if (mm->src[0] != pad || dst->src[0] != mm || r == pad || s == pad || s == mm ||
         ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1) || ggml_is_empty(dst)) {
-        return 0;
+        return false;
     }
     if (w->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 || s->type != GGML_TYPE_F32 ||
         !ggml_is_contiguous(w) || !ggml_is_contiguous(r) || !ggml_is_contiguous(s) || !ggml_is_contiguous(dst) ||
         w->ne[2] != 1 || w->ne[3] != 1 || w->ne[0] > GGML_CUDA_REL_BIAS_MAX_K ||
         s->ne[0] != 1 || s->ne[1] != dst->ne[1] || s->ne[2] != dst->ne[2] || s->ne[3] != dst->ne[3]) {
-        return 0;
+        return false;
     }
     // the kernel indexes the rows with int, rounded up to its 64-thread blocks
     if (dst->ne[0] > INT32_MAX - 64) {
-        return 0;
+        return false;
     }
-    if (ggml_cuda_tensors_overlap(w, dst) || ggml_cuda_tensors_overlap(r, dst) || ggml_cuda_tensors_overlap(s, dst)) {
-        return 0;
+    if (ggml_cuda_tensors_overlap(w, dst) || (read_r && ggml_cuda_tensors_overlap(r, dst)) || ggml_cuda_tensors_overlap(s, dst)) {
+        return false;
     }
 
+    return true;
+}
+
+static bool ggml_cuda_fusion_l2_clip_rel_bias_disabled() {
+    static const bool disabled = getenv("GGML_CUDA_NO_L2_CLIP_REL_BIAS") != nullptr;
+    return disabled;
+}
+
+// the fused L2 clip MUL(x, w) -> L2_NORM -> SCALE at nodes i .. i + 2 whose only use is the r of a relative-position bias
+// right after it (graph_optimize puts it there, ggml_cuda_move_l2_clip_to_rel_bias): the bias kernel computes the clip
+static int ggml_cuda_try_fuse_l2_clip_rel_bias(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,
+        const ggml_tensor * x, const ggml_tensor * cw, const ggml_tensor * l2, const ggml_tensor * sc, const ggml_tensor * rc) {
+    if (ggml_cuda_fusion_l2_clip_rel_bias_disabled() || cw == nullptr) {
+        return 0;
+    }
+    const ggml_tensor * w;
+    const ggml_tensor * r;
+    const ggml_tensor * s;
+    ggml_tensor *       dst;
+    if (!ggml_cuda_match_rel_bias(cgraph, i + 3, w, r, s, dst, /*read_r =*/ false) || r != rc) {
+        return 0;
+    }
+    const int64_t K = x->ne[0];
+    // the weight is one row for all, or one per row of x (per head) broadcast over the other dimensions
+    if (K > WARP_SIZE || !ggml_is_contiguous(x) || cw->ne[0] != K || (cw->ne[1] != 1 && cw->ne[1] != x->ne[1]) ||
+        cw->ne[2] != 1 || cw->ne[3] != 1 || !ggml_is_contiguous(cw) ||
+        ggml_cuda_tensors_overlap(x, dst) || ggml_cuda_tensors_overlap(cw, dst)) {
+        return 0;
+    }
+    const int     idxs[] = { i, i + 1, i + 2, i + 3, i + 4, i + 5 };
+    const ggml_op ops[]  = { GGML_OP_MUL, GGML_OP_L2_NORM, GGML_OP_SCALE, GGML_OP_PAD, GGML_OP_MUL_MAT, GGML_OP_SUB };
+    const int     out    = i + 5;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 6, ops, &out, 1)) {
+        return 0;
+    }
+    ggml_cuda_rel_bias_clip clip;
+    clip.x     = (const float *) x->data;
+    clip.w     = (const float *) cw->data;
+    clip.w_rows = (int) cw->ne[1];
+    clip.x_rows = (int) x->ne[1];
+    clip.eps   = ggml_get_op_params_f32(l2, 0);
+    clip.scale = ggml_get_op_params_f32(sc, 0);
+    clip.bias  = ggml_get_op_params_f32(sc, 1);
+    ggml_cuda_op_rel_bias(*cuda_ctx, w, r, s, dst, &clip);
+    return 5;
+}
+
+// graph_optimize: an L2 clip MUL(x, w) -> L2_NORM -> SCALE whose result only the MUL_MAT of a relative-position bias reads
+// (PAD -> MUL_MAT -> SUB) is moved to right before the PAD, past the nodes in between that do not depend on it, for
+// ggml_cuda_try_fuse_l2_clip_rel_bias; x is kept alive until the SUB
+static void ggml_cuda_move_l2_clip_to_rel_bias(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    if (ggml_cuda_fusion_l2_clip_rel_bias_disabled()) {
+        return;
+    }
+    constexpr int max_scan = 16;
+    for (int i = 0; i + 3 <= cgraph->n_nodes; ++i) {
+        ggml_tensor * mul = cgraph->nodes[i];
+        ggml_tensor * l2  = cgraph->nodes[i + 1];
+        ggml_tensor * sc  = cgraph->nodes[i + 2];
+        if (mul->op != GGML_OP_MUL || l2->op != GGML_OP_L2_NORM || sc->op != GGML_OP_SCALE || l2->src[0] != mul || sc->src[0] != l2) {
+            continue;
+        }
+        int ip = -1;
+        for (int j = i + 3; j + 3 <= cgraph->n_nodes && j <= i + 3 + max_scan; ++j) {
+            const ggml_tensor * nj = cgraph->nodes[j];
+            if (nj->op == GGML_OP_PAD && cgraph->nodes[j + 1]->op == GGML_OP_MUL_MAT && cgraph->nodes[j + 1]->src[0] == nj &&
+                cgraph->nodes[j + 1]->src[1] == sc && cgraph->nodes[j + 2]->op == GGML_OP_SUB && cgraph->nodes[j + 2]->src[0] == cgraph->nodes[j + 1]) {
+                ip = j;
+                break;
+            }
+            // a node in between that reads the clip stops the move
+            bool uses = false;
+            for (int k = 0; k < GGML_MAX_SRC && nj->src[k]; ++k) {
+                const ggml_tensor * root = ggml_cuda_view_root(nj->src[k]);
+                uses = uses || root == mul || root == l2 || root == sc;
+            }
+            if (uses || ggml_cuda_view_root(nj) == mul || ggml_cuda_view_root(nj) == l2 || ggml_cuda_view_root(nj) == sc) {
+                break;
+            }
+        }
+        if (ip < 0) {
+            continue;
+        }
+        if (ip > i + 3) {
+            std::rotate(cgraph->nodes + i, cgraph->nodes + i + 3, cgraph->nodes + ip);
+        }
+        const ggml_tensor * root = ggml_cuda_view_root(mul->src[0]);
+        if (root->op != GGML_OP_NONE) {
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(root), cgraph->nodes[ip + 2]);
+        }
+        i = ip + 2;
+    }
+}
+
+static int ggml_cuda_try_fuse_rel_bias(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static constexpr ggml_op ops[] = { GGML_OP_PAD, GGML_OP_MUL_MAT, GGML_OP_SUB };
+    const int out = i + 2;
+    const ggml_tensor * w;
+    const ggml_tensor * r;
+    const ggml_tensor * s;
+    ggml_tensor *       dst;
+    if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops, &out, 1) || !ggml_cuda_match_rel_bias(cgraph, i, w, r, s, dst)) {
+        return 0;
+    }
     ggml_cuda_op_rel_bias(*cuda_ctx, w, r, s, dst);
     return 2;
 }
