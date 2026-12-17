@@ -789,14 +789,20 @@ struct test_unary_mul : public test_case {
     const std::string layout; // operand layout, see build_graph()
     const std::string tail;   // extra consumer past the MUL, see build_graph()
 
+    std::vector<ggml_tensor *> verify;
+
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return std::string(ggml_unary_op_name(op)) + "_MUL";
     }
 
     bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     double max_nmse_err() override {
+        if (tail == "mmvq") {
+            return 5e-4;
+        }
         // the fused kernel elides the rounding of the unary result that the CPU chain
         // performs; relax the tolerance to match that drift
         switch (type) {
@@ -911,6 +917,16 @@ struct test_unary_mul : public test_case {
             // fusion still applies; catches a dispatcher that skips one node too many
             ggml_set_name(out, "mul");
             out = ggml_add(ctx, out, b);
+        } else if (tail == "mmvq") {
+            // read by a MUL_MAT with quantized weights, as the gated attention output by attn_output
+            ggml_set_name(out, "mul");
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, ne[0], 64);
+            ggml_set_name(w, "w");
+            ggml_tensor * mul = out;
+            out = ggml_mul_mat(ctx, w, ggml_reshape_2d(ctx, out, ne[0], ggml_nelements(out)/ne[0]));
+            ggml_set_name(out, "out");
+            verify = { mul, out };
+            return out;
         } else if (!tail.empty()) {
             GGML_ABORT("unknown tail %s", tail.c_str());
         }
@@ -4280,6 +4296,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_unary_mul(op, type, { 128, 2, 2, 2 }, true, "pad_other"));
             test_cases.emplace_back(new test_unary_mul(op, type, { 128, 2, 2, 2 }, true, "halves"));
             test_cases.emplace_back(new test_unary_mul(op, type, { 128, 2, 2, 2 }, false, "packed", "consumer"));
+            for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{ {3072, 1, 1, 1}, {3072, 5, 1, 1}, {256, 3, 1, 1}, {64, 2, 1, 1} }) {
+                test_cases.emplace_back(new test_unary_mul(op, type, ne, false, "packed", "mmvq"));
+                test_cases.emplace_back(new test_unary_mul(op, type, ne, true, "halves", "mmvq"));
+            }
             test_cases.emplace_back(new test_unary_mul(op, type, { 128, 2, 2, 2 }, false, "bcast"));
             test_cases.emplace_back(new test_unary_mul(op, type, { 128, 2, 2, 2 }, false, "rep_ne0"));
             test_cases.emplace_back(new test_unary_mul(op, type, { 128, 2, 2, 2 }, false, "view_mid"));

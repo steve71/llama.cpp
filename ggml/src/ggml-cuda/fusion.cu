@@ -2569,6 +2569,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
+        // if MMVQ MUL_MAT read the result (the gated attention output), it also writes their q8_1 copy of it
+        static const bool no_q8_1 = getenv("GGML_CUDA_NO_UNARY_MUL_Q8_1") != nullptr;
+        ggml_tensor * mul = cgraph->nodes[i + 1];
+        if (!no_q8_1 && ggml_cuda_op_unary_mul_q8_1_supported(node, mul)) {
+            if (void * q8_1 = ggml_cuda_q8_1_share_prefill(*cuda_ctx, cgraph, i + 1, mul)) {
+                ggml_cuda_op_unary_mul_q8_1(*cuda_ctx, node, mul, q8_1);
+                return 1;
+            }
+        }
         ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
     }
