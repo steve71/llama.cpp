@@ -5,6 +5,11 @@
 #include "inkling2.cuh"
 #include "fusion.cuh"
 #include "fwht.cuh"
+#include "mm.cuh"
+#include "mmq-few.cuh"
+#include "mmvf.cuh"
+#include "mmvq.cuh"
+#include "unary.cuh"
 #include "norm.cuh"
 
 #include <initializer_list>
@@ -913,7 +918,6 @@ static int ggml_cuda_fwht_after(const ggml_cgraph * cgraph, int end, const ggml_
     return j;
 }
 
-static const ggml_tensor * ggml_cuda_view_root(const ggml_tensor * t);
 
 static bool ggml_cuda_fusion_mmvq_multi_disabled() {
     static const bool disabled = getenv("GGML_CUDA_NO_MMVQ_MULTI") != nullptr;
@@ -941,7 +945,7 @@ static bool ggml_cuda_mmvq_multi_siblings(const ggml_tensor * a, const ggml_tens
 
 // graph_optimize: move the MUL_MAT that can share one MMVQ launch with an earlier one (ggml_cuda_try_fuse_mmvq_multi) to
 // right after it. they only read a weight and src1, which is ready there, so the order stays valid
-static void ggml_cuda_gather_mmvq_multi(ggml_cgraph * cgraph) {
+void ggml_cuda_gather_mmvq_multi(ggml_cgraph * cgraph) {
     if (ggml_cuda_fusion_mmvq_multi_disabled()) {
         return;
     }
@@ -985,7 +989,7 @@ static void ggml_cuda_gather_mmvq_multi(ggml_cgraph * cgraph) {
 
 // MUL_MAT [-> views] -> MUL_MAT ... with the same src1 and weights of the same type and row size, all for MMVQ: one launch
 // (ggml_cuda_mm_fusion_args_host::multi_n)
-static int ggml_cuda_try_fuse_mmvq_multi(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+int ggml_cuda_try_fuse_mmvq_multi(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     ggml_tensor * node = cgraph->nodes[i];
     if (ggml_cuda_fusion_mmvq_multi_disabled() || !ggml_cuda_mmvq_multi_candidate(node)) {
         return 0;
@@ -997,7 +1001,7 @@ static int ggml_cuda_try_fuse_mmvq_multi(ggml_backend_cuda_context * cuda_ctx, g
     const int64_t ne11  = src1->ne[1];
     // the choice of ggml_cuda_mul_mat for this node must be MMVQ
     if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, node, cc) ||
-        ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false) ||
+        ggml_cuda_should_use_mmvf(src0, src1->type, node->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, 1) ||
         ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false) ||
         !ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
         return 0;
@@ -1070,7 +1074,7 @@ static int ggml_cuda_try_fuse_set_rows_pair(ggml_backend_cuda_context * cuda_ctx
 // graph_optimize: the fused L2 clip and RMS norm with the FWHT after them (ggml_cuda_try_fuse_rms_norm_fwht,
 // ggml_cuda_try_fuse_l2_clip) read their input while they write the FWHT: keep the input alive until the FWHT, so
 // that the allocator does not place the FWHT partly over it (only the exact reuse of a buffer is safe there)
-static void ggml_cuda_keep_fwht_inputs(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+void ggml_cuda_keep_fwht_inputs(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_tensor * mm = cgraph->nodes[i];
         if (mm->op != GGML_OP_MUL_MAT || !ggml_cuda_op_mul_mat_use_fwht(mm)) {
@@ -1119,7 +1123,7 @@ static void ggml_cuda_keep_fwht_inputs(ggml_cgraph * cgraph, ggml_backend_graph_
 
 // graph_optimize: the fused CONT -> RMS_NORM -> MUL (ggml_cuda_try_fuse_cont_rms_norm) reads the source of the CONT
 // until the MUL: keep it alive until then, so that the fusion does not depend on where the allocator places the MUL
-static void ggml_cuda_keep_cont_rms_norm_inputs(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+void ggml_cuda_keep_cont_rms_norm_inputs(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * cont = cgraph->nodes[i];
         if (cont->op != GGML_OP_CONT) {
@@ -1143,7 +1147,7 @@ static void ggml_cuda_keep_cont_rms_norm_inputs(ggml_cgraph * cgraph, ggml_backe
 // graph_optimize: the fused depth mix (ggml_cuda_try_fuse_depth_mix) is only done when its result does not overlap its
 // inputs: keep them alive until its last MUL_MAT, so that whether it is fused does not depend on where the allocator
 // places the result (the unfused chain rounds differently)
-static void ggml_cuda_keep_depth_mix_inputs(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+void ggml_cuda_keep_depth_mix_inputs(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_tensor * mm2 = cgraph->nodes[i];
         if (mm2->op != GGML_OP_MUL_MAT) {
@@ -1889,7 +1893,7 @@ static int ggml_cuda_match_short_conv(ggml_cgraph * cgraph, int i, ggml_cuda_sho
 
 // the weighted sum of the experts of a MoE (ggml_cuda_match_moe_weighted_reduction) [-> views] -> a short conv of it, in
 // the short conv kernel (the FFN output conv of Inkling 2). match is that of node i
-static int ggml_cuda_try_fuse_moe_reduction_short_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,
+int ggml_cuda_try_fuse_moe_reduction_short_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,
         const ggml_cuda_moe_weighted_reduction_match & match) {
     static const bool disabled = getenv("GGML_CUDA_NO_MOE_REDUCTION_SHORT_CONV") != nullptr;
     if (disabled) {
@@ -1929,7 +1933,7 @@ static int ggml_cuda_try_fuse_moe_reduction_short_conv(ggml_backend_cuda_context
 
 // FWHT MUL_MAT -> RESHAPE -> UNARY(gate) -> MUL(gate, rotated) whose result MMVQ reads (the gated output of an Inkling 2
 // attention after its V rotation): one kernel does the rotation, the gate and the q8_1 copy
-static int ggml_cuda_try_fuse_fwht_unary_mul(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+int ggml_cuda_try_fuse_fwht_unary_mul(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     static const bool disabled = getenv("GGML_CUDA_NO_FWHT_UNARY_MUL") != nullptr || getenv("GGML_CUDA_NO_UNARY_MUL_Q8_1") != nullptr;
     const ggml_tensor * mm = cgraph->nodes[i];
     if (disabled || i + 4 > cgraph->n_nodes || mm->op != GGML_OP_MUL_MAT || !ggml_cuda_op_mul_mat_use_fwht(mm) ||
@@ -1963,7 +1967,7 @@ static int ggml_cuda_try_fuse_fwht_unary_mul(ggml_backend_cuda_context * cuda_ct
 // CONT of a contiguous f32 tensor [-> views] -> RMS_NORM -> MUL whose result MMVQ reads (the input of an Inkling 2 layer
 // taken out of the depth mix): the norm kernel of ggml_cuda_op_rms_norm_mul_q8_1 also does the copy. The CONT result is
 // still written for its other uses
-static int ggml_cuda_try_fuse_cont_rms_norm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+int ggml_cuda_try_fuse_cont_rms_norm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     static const bool disabled = getenv("GGML_CUDA_NO_CONT_RMS_NORM") != nullptr || getenv("GGML_CUDA_NO_RMS_NORM_Q8_1") != nullptr;
     ggml_tensor * cont = cgraph->nodes[i];
     const ggml_tensor * src = cont->src[0];
@@ -2143,7 +2147,7 @@ static int ggml_cuda_try_fuse_l2_clip_rel_bias(ggml_backend_cuda_context * cuda_
 // graph_optimize: an L2 clip MUL(x, w) -> L2_NORM -> SCALE whose result only the MUL_MAT of a relative-position bias reads
 // (PAD -> MUL_MAT -> SUB) is moved to right before the PAD, past the nodes in between that do not depend on it, for
 // ggml_cuda_try_fuse_l2_clip_rel_bias; x is kept alive until the SUB
-static void ggml_cuda_move_l2_clip_to_rel_bias(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+void ggml_cuda_move_l2_clip_to_rel_bias(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     if (ggml_cuda_fusion_l2_clip_rel_bias_disabled()) {
         return;
     }

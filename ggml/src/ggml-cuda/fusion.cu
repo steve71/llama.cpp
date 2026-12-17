@@ -935,14 +935,6 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
 // 31 nodes, so k <= 15; larger values use the per-operation path.
 static constexpr int MOE_WEIGHTED_REDUCTION_MAX_EXPERTS = 15;
 
-struct ggml_cuda_moe_weighted_reduction_match {
-    const ggml_tensor * experts      = nullptr;
-    const ggml_tensor * expert_scale = nullptr;
-    const ggml_tensor * weights      = nullptr;
-    ggml_tensor *       dst          = nullptr;
-    int                 node_count   = 0;
-};
-
 static bool ggml_cuda_match_moe_weighted_reduction(
         const ggml_cgraph * cgraph,
         int node_idx,
@@ -1078,10 +1070,10 @@ static bool ggml_cuda_match_moe_weighted_reduction(
 }
 
 
-static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
-                               int                                       node_idx,
-                               std::initializer_list<enum ggml_op>       ops,
-                               std::initializer_list<enum ggml_unary_op> unary_ops) {
+bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+                        int                                       node_idx,
+                        std::initializer_list<enum ggml_op>       ops,
+                        std::initializer_list<enum ggml_unary_op> unary_ops) {
 #ifndef NDEBUG
     const size_t num_unary = std::count(ops.begin(), ops.end(), GGML_OP_UNARY);
     GGML_ASSERT(unary_ops.size() == num_unary);
@@ -1642,13 +1634,6 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
 
     ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
     return n - 1;
-}
-
-static const ggml_tensor * ggml_cuda_view_root(const ggml_tensor * t) {
-    while (t->view_src) {
-        t = t->view_src;
-    }
-    return t;
 }
 
 // index of t in nodes [lo, hi), -1 if none
