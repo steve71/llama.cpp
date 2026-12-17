@@ -602,11 +602,13 @@ static __global__ void l2_clip_fwht_f32(
 }
 
 // rms_norm_f32 with do_vec and do_multiply (the same arithmetic) that also writes y as quantize_q8_1 would: 8
-// threads hold the 32 values of a q8_1 block. ncols is a multiple of QK8_1, the rows of y have row_blocks blocks
+// threads hold the 32 values of a q8_1 block. ncols is a multiple of QK8_1, the rows of y have row_blocks blocks.
+// xcopy: x is read from xsrc at the same offsets and written to xcopy (a CONT of a contiguous view before the norm)
 template <int block_size, int vpt>
 static __global__ void rms_norm_mul_q8_1_f32(
         const float * x, const float * mul, float * dst, block_q8_1 * y, const int ncols, const int nchannels, const int nsamples,
-        const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, const int row_blocks) {
+        const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, const int row_blocks,
+        float * xcopy) {
     ggml_cuda_pdl_lc();
     const int nrows = gridDim.x;
     const int row   = blockIdx.x;
@@ -622,7 +624,8 @@ static __global__ void rms_norm_mul_q8_1_f32(
 
     for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
         for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
-            const float * xc   = x + sample*stride_sample + channel*stride_channel + row*stride_row;
+            const int64_t xoff = sample*stride_sample + channel*stride_channel + row*stride_row;
+            const float * xc   = x + xoff;
             const int64_t orow = (int64_t) (sample*nchannels + channel)*nrows + row;
             float      * dstc  = dst + orow*ncols;
             block_q8_1 * yr    = y + orow*row_blocks;
@@ -635,6 +638,9 @@ static __global__ void rms_norm_mul_q8_1_f32(
                 const int i = tid + k*block_size;
                 if (i < ncols4) {
                     xs[k] = rms_norm_load4(xc, i);
+                    if (xcopy) {
+                        rms_norm_store4(xcopy + xoff, i, xs[k]);
+                    }
                     tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
                 }
             }
@@ -701,7 +707,8 @@ bool ggml_cuda_op_rms_norm_mul_q8_1_supported(const ggml_tensor * rms_norm, cons
         x->ne[2] <= UINT16_MAX && x->ne[3] <= UINT16_MAX;
 }
 
-void ggml_cuda_op_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul, void * q8_1) {
+void ggml_cuda_op_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul, void * q8_1,
+        const ggml_tensor * cont, bool write_cont) {
     const ggml_tensor * x = rms_norm->src[0];
     const ggml_tensor * w = mul->src[1];
     GGML_TENSOR_LOCALS(int64_t, ne0, x, ne);
@@ -717,6 +724,13 @@ void ggml_cuda_op_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor
     const float * w_d = (const float *) w->data;
     float       * d_d = (float *) mul->data;
     block_q8_1  * y_d = (block_q8_1 *) q8_1;
+    float       * c_d = nullptr;
+    if (cont) {
+        // x lies in the CONT result: read it from the source of the CONT at the same offset and write it there
+        const size_t off = (const char *) x->data - (const char *) cont->data;
+        c_d = write_cont ? (float *) x->data : nullptr;
+        x_d = (const float *) ((const char *) cont->src[0]->data + off);
+    }
     const int64_t s01 = nb01/sizeof(float);
     const int64_t s02 = nb02/sizeof(float);
     const int64_t s03 = nb03/sizeof(float);
@@ -726,7 +740,7 @@ void ggml_cuda_op_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor
         const dim3 block_dims(BLOCK_SIZE, 1, 1); \
         const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float) : 0, ctx.stream() }; \
         ggml_cuda_kernel_launch(rms_norm_mul_q8_1_f32<BLOCK_SIZE, VPT>, launch_params, \
-            x_d, w_d, d_d, y_d, (int) ne00, (int) ne02, (int) ne03, s01, s02, s03, eps, row_blocks); \
+            x_d, w_d, d_d, y_d, (int) ne00, (int) ne02, (int) ne03, s01, s02, s03, eps, row_blocks, c_d); \
     } while (0)
 
     // the block sizes of rms_norm_f32_dispatch, so that the sums are the same

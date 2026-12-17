@@ -1117,6 +1117,29 @@ static void ggml_cuda_keep_fwht_inputs(ggml_cgraph * cgraph, ggml_backend_graph_
     }
 }
 
+// graph_optimize: the fused CONT -> RMS_NORM -> MUL (ggml_cuda_try_fuse_cont_rms_norm) reads the source of the CONT
+// until the MUL: keep it alive until then, so that the fusion does not depend on where the allocator places the MUL
+static void ggml_cuda_keep_cont_rms_norm_inputs(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * cont = cgraph->nodes[i];
+        if (cont->op != GGML_OP_CONT) {
+            continue;
+        }
+        int j = i + 1;
+        while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            ++j;
+        }
+        if (j + 1 >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_RMS_NORM || ggml_cuda_view_root(cgraph->nodes[j]->src[0]) != cont ||
+            cgraph->nodes[j + 1]->op != GGML_OP_MUL || cgraph->nodes[j + 1]->src[0] != cgraph->nodes[j]) {
+            continue;
+        }
+        const ggml_tensor * root = ggml_cuda_view_root(cont->src[0]);
+        if (root->op != GGML_OP_NONE) {
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(root), cgraph->nodes[j + 1]);
+        }
+    }
+}
+
 // graph_optimize: the fused depth mix (ggml_cuda_try_fuse_depth_mix) is only done when its result does not overlap its
 // inputs: keep them alive until its last MUL_MAT, so that whether it is fused does not depend on where the allocator
 // places the result (the unfused chain rounds differently)
@@ -1935,6 +1958,53 @@ static int ggml_cuda_try_fuse_fwht_unary_mul(ggml_backend_cuda_context * cuda_ct
         GGML_ABORT("fwht unary mul: q8_1 share prefilled but not supported");
     }
     return 3;
+}
+
+// CONT of a contiguous f32 tensor [-> views] -> RMS_NORM -> MUL whose result MMVQ reads (the input of an Inkling 2 layer
+// taken out of the depth mix): the norm kernel of ggml_cuda_op_rms_norm_mul_q8_1 also does the copy. The CONT result is
+// still written for its other uses
+static int ggml_cuda_try_fuse_cont_rms_norm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = getenv("GGML_CUDA_NO_CONT_RMS_NORM") != nullptr || getenv("GGML_CUDA_NO_RMS_NORM_Q8_1") != nullptr;
+    ggml_tensor * cont = cgraph->nodes[i];
+    const ggml_tensor * src = cont->src[0];
+    if (disabled || cont->type != GGML_TYPE_F32 || src->type != GGML_TYPE_F32 || !ggml_is_contiguous(src) || !ggml_is_contiguous(cont) ||
+        ggml_nbytes(src) != ggml_nbytes(cont) || ggml_cuda_tensors_overlap(src, cont)) {
+        return 0;
+    }
+    int j = i + 1;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (j + 2 > cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * rn  = cgraph->nodes[j];
+    ggml_tensor * mul = cgraph->nodes[j + 1];
+    if (rn->op != GGML_OP_RMS_NORM || ggml_cuda_view_root(rn->src[0]) != cont || mul->op != GGML_OP_MUL || mul->src[0] != rn ||
+        !ggml_cuda_can_fuse(cgraph, j, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) || !ggml_cuda_op_rms_norm_mul_q8_1_supported(rn, mul) ||
+        ggml_cuda_tensors_overlap(src, mul)) {
+        return 0;
+    }
+    // when the norm is the only use of the CONT result, it is not written at all (its memory may be the MUL result)
+    int     idxs[16];
+    ggml_op ops[16];
+    int     n_sub = 0;
+    for (int k = i; k <= j + 1 && n_sub < 16; ++k) {
+        idxs[n_sub] = k;
+        ops[n_sub]  = cgraph->nodes[k]->op;
+        n_sub++;
+    }
+    const int  out     = j + 1;
+    const bool write_c = n_sub == 16 || !ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops, &out, 1);
+    if (write_c && (ggml_cuda_tensors_overlap(cont, mul) || ggml_cuda_tensors_overlap(mul->src[1], cont))) {
+        return 0;
+    }
+    void * q8_1 = ggml_cuda_q8_1_share_prefill(*cuda_ctx, cgraph, j + 1, mul);
+    if (q8_1 == nullptr) {
+        return 0;
+    }
+    ggml_cuda_op_rms_norm_mul_q8_1(*cuda_ctx, rn, mul, q8_1, cont, write_c);
+    return j + 1 - i;
 }
 
 static bool ggml_cuda_fusion_short_conv_pair_disabled() {

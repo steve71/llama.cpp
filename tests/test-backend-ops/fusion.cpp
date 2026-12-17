@@ -1340,8 +1340,10 @@ struct test_rms_norm_mul_mat : public test_case {
     const int64_t m;                 // rows of the weights
     const bool    v;                 // x is a view of every other row of a wider tensor
     const bool    mmid;              // read instead by a MUL_MAT_ID through a reshape, as the experts of a MoE
+    const int     cont;              // x is a CONT of a contiguous view of a computed tensor: 1 only the norm reads it, 2 also another node
 
     std::vector<ggml_tensor *> verify;
+    ggml_tensor * other = nullptr;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -1352,12 +1354,12 @@ struct test_rms_norm_mul_mat : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR5(type_a, ne, m, v, mmid);
+        return VARS_TO_STR6(type_a, ne, m, v, mmid, cont);
     }
 
     test_rms_norm_mul_mat(ggml_type type_a = GGML_TYPE_Q4_0, std::array<int64_t, 4> ne = {2304, 1, 1, 1}, int64_t m = 64, bool v = false,
-            bool mmid = false)
-        : type_a(type_a), ne(ne), m(m), v(v), mmid(mmid) {}
+            bool mmid = false, int cont = 0)
+        : type_a(type_a), ne(ne), m(m), v(v), mmid(mmid), cont(cont) {}
 
     void initialize_tensors(ggml_context * ctx) override {
         std::default_random_engine rng(7);
@@ -1393,6 +1395,20 @@ struct test_rms_norm_mul_mat : public test_case {
         if (v) {
             x = ggml_view_4d(ctx, x, ne[0], ne[1], ne[2], ne[3], 2*x->nb[1], x->nb[2], x->nb[3], 0);
         }
+        if (cont) {
+            // the second half of the rows of a computed tensor, copied (as an Inkling 2 layer input out of the depth mix)
+            const int64_t T  = ggml_nelements(x)/ne[0];
+            ggml_tensor * bg = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], 2*T), 0.5f);
+            ggml_tensor * xc = ggml_cont(ctx, ggml_view_2d(ctx, bg, ne[0], T, bg->nb[1], T*bg->nb[1]));
+            ggml_set_name(xc, "xc");
+            // 2: another use of the copy after the norm, so the fused kernel must write it
+            other = cont == 2 ? ggml_scale(ctx, xc, 2.0f) : nullptr;
+            if (other) {
+                ggml_set_name(other, "other");
+                verify.push_back(other);
+            }
+            x = ggml_reshape_4d(ctx, xc, ne[0], ne[1], ne[2], ne[3]);
+        }
         ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
         ggml_set_name(w, "w");
         ggml_tensor * cur = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
@@ -1406,7 +1422,7 @@ struct test_rms_norm_mul_mat : public test_case {
             ggml_set_name(ids, "ids");
             ggml_tensor * y = ggml_mul_mat_id(ctx, e, ggml_reshape_3d(ctx, cur, ne[0], 1, T), ids);
             ggml_set_name(y, "out");
-            verify = { cur, y };
+            verify.insert(verify.end(), { cur, y });
             return y;
         }
         ggml_tensor * a0 = ggml_new_tensor_2d(ctx, type_a, ne[0], m);
@@ -1417,9 +1433,12 @@ struct test_rms_norm_mul_mat : public test_case {
         ggml_set_name(y0, "y0");
         ggml_tensor * y1 = ggml_mul_mat(ctx, a1, cur);
         ggml_set_name(y1, "out");
-        verify = { cur, y0, y1 };
+        verify.insert(verify.end(), { cur, y0, y1 });
         if (gf) {
             ggml_build_forward_expand(gf, y0);
+            if (other) {
+                ggml_build_forward_expand(gf, other);
+            }
         }
         return y1;
     }
@@ -5312,6 +5331,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             for (bool v : { false, true }) {
                 test_cases.emplace_back(new test_rms_norm_mul_mat(type_a, ne, 64, v));
                 test_cases.emplace_back(new test_rms_norm_mul_mat(type_a, ne, 64, v, true));
+                if (!v) {
+                    test_cases.emplace_back(new test_rms_norm_mul_mat(type_a, ne, 64, false, false, 1));
+                    test_cases.emplace_back(new test_rms_norm_mul_mat(type_a, ne, 64, false, false, 2));
+                }
             }
         }
     }

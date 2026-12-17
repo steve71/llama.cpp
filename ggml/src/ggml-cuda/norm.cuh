@@ -26,7 +26,10 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 // rms_norm times a weight vector (dst = mul) that also writes the q8_1 copy of mul that quantize_row_q8_1_cuda makes
 // for MMVQ, rows padded to MATRIX_ROW_PADDING; returns false for shapes it does not handle, before writing anything
 bool ggml_cuda_op_rms_norm_mul_q8_1_supported(const ggml_tensor * rms_norm, const ggml_tensor * mul);
-void ggml_cuda_op_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul, void * q8_1);
+// cont: a CONT of a contiguous tensor whose result x lies in, done by the same kernel (x is read from its source)
+// write_cont false: only x is read from the source of the CONT, its result is not written (no other use)
+void ggml_cuda_op_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul, void * q8_1,
+        const ggml_tensor * cont = nullptr, bool write_cont = true);
 
 // rms_norm (no weight) followed by a fast Walsh-Hadamard transform of each row (as ggml_cuda_op_l2_clip_fwht); writes dst
 // and rot; returns false for shapes it does not handle
