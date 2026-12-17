@@ -2626,6 +2626,8 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     };
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_keep_fwht_inputs(cgraph, params);
+    ggml_cuda_keep_depth_mix_inputs(cgraph, params);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
