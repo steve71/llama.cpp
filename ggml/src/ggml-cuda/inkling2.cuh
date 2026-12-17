@@ -1,9 +1,25 @@
 #pragma once
 
 #include "common-context.cuh"
+#include "ggml-backend-impl.h"
 
 // fused op chains of the Inkling 2 graph
 int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+
+// fused chains that ggml_cuda_try_fuse tries itself, in its order of the fusions; each returns the nodes to skip, 0 if none
+struct ggml_cuda_moe_weighted_reduction_match;
+int ggml_cuda_try_fuse_cont_rms_norm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+int ggml_cuda_try_fuse_fwht_unary_mul(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+int ggml_cuda_try_fuse_moe_reduction_short_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,
+        const ggml_cuda_moe_weighted_reduction_match & match);
+int ggml_cuda_try_fuse_mmvq_multi(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+
+// graph_optimize: node moves and alloc deps of the fused chains above (ggml_cuda_fusion_add_alloc_deps)
+void ggml_cuda_gather_mmvq_multi(ggml_cgraph * cgraph);
+void ggml_cuda_move_l2_clip_to_rel_bias(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
+void ggml_cuda_keep_fwht_inputs(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
+void ggml_cuda_keep_cont_rms_norm_inputs(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
+void ggml_cuda_keep_depth_mix_inputs(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 
 struct ggml_cuda_depth_mix_match {
     const ggml_tensor * stack    = nullptr;
