@@ -230,6 +230,123 @@ static void set_rows_cuda(
     }
 }
 
+// the parameters of k_set_rows_quant for one SET_ROWS of k_set_rows_quant_pair
+template <typename idx_t>
+struct set_rows_quant_args {
+    const float * src0;
+    const idx_t * src1;
+    char        * dst;
+    int64_t ne_total;
+    int64_t s01, s02, s03;
+    int64_t s10, s11, s12;
+    int64_t s1, s2, s3;
+    uint3   ne00, ne01, ne02, ne11, ne12;
+};
+
+// k_set_rows_quant for two SET_ROWS: the first a.ne_total threads do a, the rest b
+template <typename idx_t, typename block_type, int qk, void (*quantize_func)(const float *, block_type *)>
+static __global__ void k_set_rows_quant_pair(const set_rows_quant_args<idx_t> a, const set_rows_quant_args<idx_t> b) {
+    int64_t i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
+
+    const bool is_a = i < a.ne_total;
+    if (!is_a) {
+        i -= a.ne_total;
+        if (i >= b.ne_total) {
+            return;
+        }
+    }
+    const set_rows_quant_args<idx_t> & p = is_a ? a : b;
+
+    uint32_t tmp = (uint32_t) (i * qk);
+    uint2    div_mod;
+
+    div_mod           = fast_div_modulo(tmp, p.ne00);
+    const int64_t i00 = div_mod.y;
+    tmp               = div_mod.x;
+
+    div_mod           = fast_div_modulo(tmp, p.ne01);
+    const int64_t i01 = div_mod.y;
+    tmp               = div_mod.x;
+
+    div_mod           = fast_div_modulo(tmp, p.ne02);
+    const int64_t i02 = div_mod.y;
+    const int64_t i03 = div_mod.x;
+
+    const int64_t i12 = fastmodulo((uint32_t) i03, p.ne12);
+    const int64_t i11 = fastmodulo((uint32_t) i02, p.ne11);
+    const int64_t i10 = i01;
+
+    ggml_cuda_pdl_sync();
+    const int64_t dst_row = *(p.src1 + i10*p.s10 + i11*p.s11 + i12*p.s12);
+
+    const float * src0_row    = p.src0 + i01*p.s01 + i02*p.s02 + i03*p.s03;
+    block_type  * dst_row_ptr = (block_type *) (p.dst + dst_row*p.s1 + i02*p.s2 + i03*p.s3);
+
+    quantize_func(src0_row + i00, dst_row_ptr + i00 / qk);
+}
+
+template <typename idx_t>
+static bool set_rows_quant_args_init(const ggml_tensor * dst, int64_t qk, set_rows_quant_args<idx_t> & p) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    if (ne00 % qk != 0 || ne01 <= 0 || ne02 <= 0 || ne03 <= 0 || ne11 <= 0 || ne12 <= 0 || src0->nb[0] != sizeof(float) ||
+        ne00*ne01*ne02*ne03 > (int64_t) UINT32_MAX) {
+        return false;
+    }
+    p.src0     = (const float *) src0->data;
+    p.src1     = (const idx_t *) src1->data;
+    p.dst      = (char *) dst->data;
+    p.ne_total = ne00*ne01*ne02*ne03 / qk;
+    p.s01 = nb01/sizeof(float); p.s02 = nb02/sizeof(float); p.s03 = nb03/sizeof(float);
+    p.s10 = nb10/sizeof(idx_t); p.s11 = nb11/sizeof(idx_t); p.s12 = nb12/sizeof(idx_t);
+    p.s1  = nb1; p.s2 = nb2; p.s3 = nb3;
+    p.ne00 = init_fastdiv_values((uint32_t) ne00);
+    p.ne01 = init_fastdiv_values((uint32_t) ne01);
+    p.ne02 = init_fastdiv_values((uint32_t) ne02);
+    p.ne11 = init_fastdiv_values((uint32_t) ne11);
+    p.ne12 = init_fastdiv_values((uint32_t) ne12);
+    return true;
+}
+
+template <typename idx_t, typename block_type, int qk, void (*quantize_func)(const float *, block_type *)>
+static bool set_rows_quant_pair_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * a, const ggml_tensor * b) {
+    set_rows_quant_args<idx_t> pa;
+    set_rows_quant_args<idx_t> pb;
+    if (!set_rows_quant_args_init(a, qk, pa) || !set_rows_quant_args_init(b, qk, pb)) {
+        return false;
+    }
+    const int64_t ne_total   = pa.ne_total + pb.ne_total;
+    const int     num_blocks = (ne_total + CUDA_SET_ROWS_BLOCK_SIZE - 1) / CUDA_SET_ROWS_BLOCK_SIZE;
+    k_set_rows_quant_pair<idx_t, block_type, qk, quantize_func><<<num_blocks, CUDA_SET_ROWS_BLOCK_SIZE, 0, ctx.stream()>>>(pa, pb);
+    return true;
+}
+
+template <typename idx_t>
+static bool set_rows_pair_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * a, const ggml_tensor * b) {
+    switch (a->type) {
+        case GGML_TYPE_Q4_0:   return set_rows_quant_pair_cuda<idx_t, block_q4_0,   QK4_0,  quantize_f32_q4_0_block>(ctx, a, b);
+        case GGML_TYPE_Q4_1:   return set_rows_quant_pair_cuda<idx_t, block_q4_1,   QK4_1,  quantize_f32_q4_1_block>(ctx, a, b);
+        case GGML_TYPE_Q5_0:   return set_rows_quant_pair_cuda<idx_t, block_q5_0,   QK5_0,  quantize_f32_q5_0_block>(ctx, a, b);
+        case GGML_TYPE_Q5_1:   return set_rows_quant_pair_cuda<idx_t, block_q5_1,   QK5_1,  quantize_f32_q5_1_block>(ctx, a, b);
+        case GGML_TYPE_Q8_0:   return set_rows_quant_pair_cuda<idx_t, block_q8_0,   QK8_0,  quantize_f32_q8_0_block>(ctx, a, b);
+        case GGML_TYPE_IQ4_NL: return set_rows_quant_pair_cuda<idx_t, block_iq4_nl, QK4_NL, quantize_f32_iq4_nl_block>(ctx, a, b);
+        default:               return false;
+    }
+}
+
+bool ggml_cuda_op_set_rows_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b) {
+    if (a->type != b->type || a->src[0]->type != GGML_TYPE_F32 || b->src[0]->type != GGML_TYPE_F32 ||
+        a->src[1]->type != b->src[1]->type) {
+        return false;
+    }
+    if (a->src[1]->type == GGML_TYPE_I64) {
+        return set_rows_pair_cuda<int64_t>(ctx, a, b);
+    }
+    return set_rows_pair_cuda<int32_t>(ctx, a, b);
+}
+
 template<typename src_t, typename idx_t>
 static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const src_t * src0_d = (const src_t *)src0->data;
