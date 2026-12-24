@@ -19,7 +19,6 @@ void ggml_cuda_gather_mmvq_multi(ggml_cgraph * cgraph);
 void ggml_cuda_move_l2_clip_to_rel_bias(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 void ggml_cuda_keep_fwht_inputs(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 void ggml_cuda_keep_cont_rms_norm_inputs(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
-void ggml_cuda_keep_depth_mix_inputs(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 
 struct ggml_cuda_depth_mix_match {
     const ggml_tensor * stack    = nullptr;
