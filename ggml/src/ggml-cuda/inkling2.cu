@@ -1181,38 +1181,6 @@ void ggml_cuda_keep_cont_rms_norm_inputs(ggml_cgraph * cgraph, ggml_backend_grap
     }
 }
 
-// graph_optimize: the fused depth mix (ggml_cuda_try_fuse_depth_mix) is only done when its result does not overlap its
-// inputs: keep them alive until its last MUL_MAT, so that whether it is fused does not depend on where the allocator
-// places the result (the unfused chain rounds differently)
-void ggml_cuda_keep_depth_mix_inputs(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        ggml_tensor * mm2 = cgraph->nodes[i];
-        if (mm2->op != GGML_OP_MUL_MAT) {
-            continue;
-        }
-        const ggml_tensor * sm = mm2->src[0];
-        const ggml_tensor * ct = mm2->src[1];
-        if (sm->op != GGML_OP_SOFT_MAX || ct->op != GGML_OP_CONT || ct->src[0]->op != GGML_OP_TRANSPOSE) {
-            continue;
-        }
-        const ggml_tensor * cc  = ct->src[0]->src[0];
-        const ggml_tensor * mm1 = sm->src[0];
-        if (cc->op != GGML_OP_CONCAT || mm1->op != GGML_OP_MUL_MAT || mm1->src[0] != cc) {
-            continue;
-        }
-        // the norm may be fused or not: keep both it and its input
-        const ggml_tensor * x     = cc->src[1];
-        const ggml_tensor * cur   = x->op == GGML_OP_RMS_NORM ? x->src[0] : x;
-        const ggml_tensor * query = mm1->src[1]->op == GGML_OP_REPEAT ? mm1->src[1]->src[0] : mm1->src[1];
-        for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ cc->src[0], x, cur, query }) {
-            t = ggml_cuda_view_root(t);
-            if (t->op != GGML_OP_NONE) {
-                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), mm2);
-            }
-        }
-    }
-}
-
 static bool ggml_cuda_fusion_rms_norm_fwht_disabled() {
     static const bool disabled = getenv("GGML_CUDA_NO_RMS_NORM_FWHT") != nullptr;
     return disabled;
