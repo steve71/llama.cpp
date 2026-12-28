@@ -1349,7 +1349,7 @@ static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cg
     // the down projection of the experts reads the result: write its q8_1 copy too
     static const bool no_q8_1 = getenv("GGML_CUDA_NO_SITU_Q8_1") != nullptr;
     void * q8_1 = nullptr;
-    if (!no_q8_1 && nd[9]->ne[0] % QK8_1 == 0 && ggml_is_contiguous(nd[9])) {
+    if (!no_q8_1 && type == GGML_TYPE_F32 && nd[9]->ne[0] % QK8_1 == 0 && ggml_is_contiguous(nd[9])) {
         q8_1 = ggml_cuda_q8_1_share_prefill(*cuda_ctx, cgraph, i + n - 1, nd[9]);
     }
     ggml_cuda_op_situ(*cuda_ctx, gate, up, s, b, nd[9], q8_1);
