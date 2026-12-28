@@ -6,9 +6,15 @@
 #include "inkling2.cuh"
 #include "fusion.cuh"
 #include "fwht.cuh"
+#include "mm.cuh"
+#include "mmq-few.cuh"
+#include "mmvf.cuh"
+#include "mmvq.cuh"
+#include "unary.cuh"
 #include "norm.cuh"
 
 #include <initializer_list>
+#include "mmf.cuh"
 
 // the fused kernels keep the operation order of the unfused graph where it is cheap to do so,
 // __fmul_rn/__fadd_rn stop the compiler from contracting a separate MUL and ADD into one FMA
@@ -606,6 +612,196 @@ static bool ggml_cuda_can_bcast_to(const ggml_tensor * src, const ggml_tensor * 
     return true;
 }
 
+// the index of a FWHT MUL_MAT (ggml_cuda_op_mul_mat_use_fwht) of t right after node `end` (views in between), -1 if none,
+// with rows that divide those of t;
+// the MUL_MAT may be t or src itself (a kernel that reads a row before it writes it), but must not overlap them otherwise
+static int ggml_cuda_fwht_after(const ggml_cgraph * cgraph, int end, const ggml_tensor * t, const ggml_tensor * src) {
+    int j = end + 1;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (j >= cgraph->n_nodes) {
+        return -1;
+    }
+    const ggml_tensor * mm = cgraph->nodes[j];
+    const ggml_tensor * b  = mm->op == GGML_OP_MUL_MAT ? mm->src[1] : nullptr;
+    while (b && b != t && ggml_cuda_is_view_or_noop(b) && b->src[0] && b->data == b->src[0]->data) {
+        b = b->src[0];
+    }
+    const bool mm_is_t   = mm->data == t->data;
+    const bool mm_is_src = mm->data == src->data && ggml_is_contiguous(src);
+    // the rows of the FWHT may be shorter than those of t: each row of t is then several transforms
+    if (b != t || !ggml_cuda_op_mul_mat_use_fwht(mm) || mm->src[1]->type != GGML_TYPE_F32 || t->ne[0] % mm->ne[0] != 0 ||
+        !(mm_is_t || !ggml_cuda_tensors_overlap(mm, t)) || !(mm_is_src || !ggml_cuda_tensors_overlap(mm, src))) {
+        return -1;
+    }
+    return j;
+}
+
+static bool ggml_cuda_fusion_mmvq_multi_disabled() {
+    static const bool disabled = getenv("GGML_CUDA_NO_MMVQ_MULTI") != nullptr;
+    return disabled;
+}
+
+// a MUL_MAT of a weight matrix (a leaf) by an F32 src1 that the MMVQ of several MUL_MAT can share, without the checks
+// that depend on the batch size (graph_optimize must give the same node order for every ubatch size)
+static bool ggml_cuda_mmvq_multi_candidate(const ggml_tensor * node) {
+    if (node->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    const ggml_tensor * src0 = node->src[0];
+    const ggml_tensor * src1 = node->src[1];
+    return ggml_is_quantized(src0->type) && src0->op == GGML_OP_NONE && ggml_is_matrix(src0) && ggml_is_contiguous(src0) &&
+        src1->type == GGML_TYPE_F32 && src1->ne[2] == 1 && src1->ne[3] == 1 && node->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(node) && !ggml_cuda_op_mul_mat_use_fwht(node) && ggml_get_src_scale(node, 0) == nullptr &&
+        (src0->buffer == nullptr || ggml_backend_buffer_get_usage(src0->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+}
+
+static bool ggml_cuda_mmvq_multi_siblings(const ggml_tensor * a, const ggml_tensor * b) {
+    return b->src[1] == a->src[1] && b->src[0]->type == a->src[0]->type && b->src[0]->ne[0] == a->src[0]->ne[0] &&
+        b->src[0]->nb[1] == a->src[0]->nb[1];
+}
+
+// graph_optimize: move the MUL_MAT that can share one MMVQ launch with an earlier one (ggml_cuda_try_fuse_mmvq_multi) to
+// right after it. they only read a weight and src1, which is ready there, so the order stays valid
+void ggml_cuda_gather_mmvq_multi(ggml_cgraph * cgraph) {
+    if (ggml_cuda_fusion_mmvq_multi_disabled()) {
+        return;
+    }
+    constexpr int max_scan = 512;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (!ggml_cuda_mmvq_multi_candidate(node)) {
+            continue;
+        }
+        const ggml_tensor * root1 = ggml_cuda_view_root(node->src[1]);
+        std::vector<int> sib;
+        for (int j = i + 1; j < cgraph->n_nodes && j <= i + max_scan && (int) sib.size() < GGML_CUDA_MMVQ_MULTI_MAX; ++j) {
+            const ggml_tensor * nj = cgraph->nodes[j];
+            if (ggml_cuda_mmvq_multi_candidate(nj) && ggml_cuda_mmvq_multi_siblings(node, nj)) {
+                sib.push_back(j);
+                continue;
+            }
+            // stop at a node that writes into src1 (in place, through a view)
+            if (!ggml_cuda_is_view_or_noop(nj) && ggml_cuda_view_root(nj) == root1) {
+                break;
+            }
+        }
+        if (sib.empty()) {
+            continue;
+        }
+        std::vector<ggml_tensor *> run, kept;
+        size_t k = 0;
+        for (int j = i + 1; j <= sib.back(); ++j) {
+            if (k < sib.size() && sib[k] == j) {
+                run.push_back(cgraph->nodes[j]);
+                ++k;
+            } else {
+                kept.push_back(cgraph->nodes[j]);
+            }
+        }
+        std::copy(run.begin(), run.end(), cgraph->nodes + i + 1);
+        std::copy(kept.begin(), kept.end(), cgraph->nodes + i + 1 + run.size());
+        i += (int) run.size();
+    }
+}
+
+// MUL_MAT [-> views] -> MUL_MAT ... with the same src1 and weights of the same type and row size, all for MMVQ: one launch
+// (ggml_cuda_mm_fusion_args_host::multi_n)
+int ggml_cuda_try_fuse_mmvq_multi(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * node = cgraph->nodes[i];
+    if (ggml_cuda_fusion_mmvq_multi_disabled() || !ggml_cuda_mmvq_multi_candidate(node)) {
+        return 0;
+    }
+    const ggml_tensor * src0 = node->src[0];
+    const ggml_tensor * src1 = node->src[1];
+    const int cc        = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    const int warp_size = ggml_cuda_info().devices[cuda_ctx->device].warp_size;
+    const int64_t ne11  = src1->ne[1];
+    // the choice of ggml_cuda_mul_mat for this node must be MMVQ
+    if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, node, cc) ||
+        ggml_cuda_should_use_mmvf(src0, src1->type, node->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, 1) ||
+        ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false) ||
+        !ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+        return 0;
+    }
+
+    ggml_cuda_mm_fusion_args_host fusion = {};
+    int last = i;
+    for (int j = i + 1; j < cgraph->n_nodes && fusion.multi_n < GGML_CUDA_MMVQ_MULTI_MAX; ++j) {
+        ggml_tensor * nj = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(nj)) {
+            continue;
+        }
+        if (!ggml_cuda_mmvq_multi_candidate(nj) || !ggml_cuda_mmvq_multi_siblings(node, nj) ||
+            ggml_cuda_tensors_overlap(nj, src1) || ggml_cuda_tensors_overlap(nj, node)) {
+            break;
+        }
+        bool overlap = false;
+        for (int m = 0; m < fusion.multi_n; ++m) {
+            overlap = overlap || ggml_cuda_tensors_overlap(nj, fusion.multi_dst[m]);
+        }
+        if (overlap) {
+            break;
+        }
+        fusion.multi_src0[fusion.multi_n] = nj->src[0];
+        fusion.multi_dst[fusion.multi_n]  = nj;
+        fusion.multi_n++;
+        last = j;
+    }
+    if (fusion.multi_n == 0 || ggml_cuda_tensors_overlap(node, src1)) {
+        return 0;
+    }
+    ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, nullptr, node, &fusion);
+    return last - i;
+}
+
+// graph_optimize: the fused L2 clip with the FWHT after it
+// (ggml_cuda_try_fuse_l2_clip) reads its input while it writes the FWHT: keep the input alive until the FWHT, so
+// that the allocator does not place the FWHT partly over it (only the exact reuse of a buffer is safe there)
+void ggml_cuda_keep_fwht_inputs(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * mm = cgraph->nodes[i];
+        if (mm->op != GGML_OP_MUL_MAT || !ggml_cuda_op_mul_mat_use_fwht(mm)) {
+            continue;
+        }
+        const ggml_tensor * t = mm->src[1];
+        while (ggml_cuda_is_view_or_noop(t) && t->src[0] && t->data == t->src[0]->data) {
+            t = t->src[0];
+        }
+        // -> RESHAPE -> MUL(UNARY(gate), .) (ggml_cuda_try_fuse_fwht_unary_mul): the rotation input and the gate are
+        // read by the fused kernel, keep them until the MUL
+        for (int j = i + 1; j < cgraph->n_nodes && j <= i + 8; ++j) {
+            ggml_tensor * mul = cgraph->nodes[j];
+            if (mul->op != GGML_OP_MUL || mul->src[1] == nullptr) {
+                continue;
+            }
+            const int r = mul->src[0]->op == GGML_OP_RESHAPE && mul->src[0]->src[0] == mm ? 0 :
+                          mul->src[1]->op == GGML_OP_RESHAPE && mul->src[1]->src[0] == mm ? 1 : -1;
+            const ggml_tensor * un = r >= 0 ? mul->src[1 - r] : nullptr;
+            if (un && un->op == GGML_OP_UNARY) {
+                const ggml_tensor * roots[] = { ggml_cuda_view_root(mm->src[1]), ggml_cuda_view_root(un->src[0]) };
+                for (const ggml_tensor * root : roots) {
+                    if (root->op != GGML_OP_NONE) {
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(root), mul);
+                    }
+                }
+            }
+            break;
+        }
+        // [MUL(x, w)] -> L2_NORM -> SCALE [-> MUL(f)]: the computed inputs of the nodes of up to 4 such nodes back
+        // (x may be the result of a SCALE or MUL itself, the few more kept alive are small)
+        for (int k = 0; k < 4 && (t->op == GGML_OP_MUL || t->op == GGML_OP_SCALE || t->op == GGML_OP_L2_NORM); ++k) {
+            for (int s = 0; s < GGML_MAX_SRC && t->src[s]; ++s) {
+                if (t->src[s]->op != GGML_OP_NONE) {
+                    params->add_alloc_dep(params->user_data, t->src[s], mm);
+                }
+            }
+            t = t->src[0];
+        }
+    }
+}
+
 static bool ggml_cuda_fusion_l2_clip_fwht_disabled() {
     static const bool disabled = getenv("GGML_CUDA_NO_L2_CLIP_FWHT") != nullptr;
     return disabled;
@@ -669,24 +865,11 @@ static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml
         }
 
         // a FWHT of the result right after it (views in between) is done by the same kernel
-        int j = i + n;
-        while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
-            ++j;
-        }
-        if (j < cgraph->n_nodes && !ggml_cuda_fusion_l2_clip_fwht_disabled()) {
-            ggml_tensor * mm = cgraph->nodes[j];
-            const ggml_tensor * b = mm->op == GGML_OP_MUL_MAT ? mm->src[1] : nullptr;
-            while (b && b != dst && ggml_cuda_is_view_or_noop(b) && b->src[0] && b->data == b->src[0]->data) {
-                b = b->src[0];
-            }
-            // a lane reads its columns of a row before it writes them, so mm may be dst or x itself (the allocator reuses
-            // the buffer of a tensor that is not read later), but must not overlap them otherwise
-            const bool mm_is_dst = mm->data == dst->data;
-            const bool mm_is_x   = mm->data == x->data && ggml_is_contiguous(x);
-            if (b == dst && ggml_cuda_op_mul_mat_use_fwht(mm) && mm->src[1]->type == GGML_TYPE_F32 && mm->ne[0] == dst->ne[0] &&
-                (mm_is_dst || !ggml_cuda_tensors_overlap(mm, dst)) && (mm_is_x || !ggml_cuda_tensors_overlap(mm, x)) &&
-                (!w || !ggml_cuda_tensors_overlap(mm, w)) && (!f || !ggml_cuda_tensors_overlap(mm, f)) &&
-                ggml_cuda_op_l2_clip_fwht(*cuda_ctx, x, w, l2, sc, f, dst, mm)) {
+        if (!ggml_cuda_fusion_l2_clip_fwht_disabled() && (!w || !ggml_cuda_tensors_overlap(w, dst)) &&
+            (!f || !ggml_cuda_tensors_overlap(f, dst))) {
+            const int j = ggml_cuda_fwht_after(cgraph, i + n - 1, dst, x);
+            if (j >= 0 && (!w || !ggml_cuda_tensors_overlap(cgraph->nodes[j], w)) && (!f || !ggml_cuda_tensors_overlap(cgraph->nodes[j], f)) &&
+                ggml_cuda_op_l2_clip_fwht(*cuda_ctx, x, w, l2, sc, f, dst, cgraph->nodes[j])) {
                 return j - i;
             }
         }
@@ -1260,6 +1443,39 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
 
     ggml_cuda_op_short_conv(*cuda_ctx, args);
     return n - 1;
+}
+
+// FWHT MUL_MAT -> RESHAPE -> UNARY(gate) -> MUL(gate, rotated) whose result MMVQ reads (the gated output of an Inkling 2
+// attention after its V rotation): one kernel does the rotation, the gate and the q8_1 copy
+int ggml_cuda_try_fuse_fwht_unary_mul(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = getenv("GGML_CUDA_NO_FWHT_UNARY_MUL") != nullptr || getenv("GGML_CUDA_NO_UNARY_MUL_Q8_1") != nullptr;
+    const ggml_tensor * mm = cgraph->nodes[i];
+    if (disabled || i + 4 > cgraph->n_nodes || mm->op != GGML_OP_MUL_MAT || !ggml_cuda_op_mul_mat_use_fwht(mm) ||
+        mm->src[1]->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm->src[1]) || !ggml_is_contiguous(mm)) {
+        return 0;
+    }
+    const ggml_tensor * rs  = cgraph->nodes[i + 1];
+    ggml_tensor *       un  = cgraph->nodes[i + 2];
+    ggml_tensor *       mul = cgraph->nodes[i + 3];
+    if (rs->op != GGML_OP_RESHAPE || rs->src[0] != mm || un->op != GGML_OP_UNARY || mul->op != GGML_OP_MUL ||
+        !((mul->src[0] == rs && mul->src[1] == un) || (mul->src[0] == un && mul->src[1] == rs))) {
+        return 0;
+    }
+    const int     idxs[] = { i, i + 1, i + 2, i + 3 };
+    const ggml_op ops[]  = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL };
+    const int     out    = i + 3;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, &out, 1) || !ggml_cuda_op_unary_mul_q8_1_supported(un, mul) ||
+        ggml_cuda_tensors_overlap(mul, mm->src[1]) || ggml_cuda_tensors_overlap(mul, un->src[0])) {
+        return 0;
+    }
+    void * q8_1 = ggml_cuda_q8_1_share_prefill(*cuda_ctx, cgraph, i + 3, mul);
+    if (q8_1 == nullptr) {
+        return 0;
+    }
+    if (!ggml_cuda_op_fwht_unary_mul_q8_1(*cuda_ctx, mm->src[1], un, mul, q8_1)) {
+        GGML_ABORT("fwht unary mul: q8_1 share prefilled but not supported");
+    }
+    return 3;
 }
 
 // relative-position bias: PAD (zero rows after w) -> MUL_MAT(pad, r) -> SUB(one value per column)

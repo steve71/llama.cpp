@@ -3,6 +3,8 @@
 #include "common-context.cuh"
 #include "ggml-backend-impl.h"
 
+#include <initializer_list>
+
 static inline bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     const char * a0 = (const char *) a->data;
     const char * b0 = (const char *) b->data;
@@ -23,8 +25,35 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                           const ggml_tensor * may_alias    = nullptr,
                                           const bool          check_inputs = false);
 
+// the tensor that t is a view of, t if none
+static inline const ggml_tensor * ggml_cuda_view_root(const ggml_tensor * t) {
+    while (t->view_src) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+// whether the nodes from node_idx on are ops (with unary_ops for their UNARY nodes) and the fused kernel of that chain can run them
+bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+                        int                                       node_idx,
+                        std::initializer_list<enum ggml_op>       ops,
+                        std::initializer_list<enum ggml_unary_op> unary_ops);
+
+// the MoE weighted sum of the experts: sum over the experts of experts*expert_scale*weights
+struct ggml_cuda_moe_weighted_reduction_match {
+    const ggml_tensor * experts      = nullptr;
+    const ggml_tensor * expert_scale = nullptr;
+    const ggml_tensor * weights      = nullptr;
+    ggml_tensor *       dst          = nullptr;
+    int                 node_count   = 0;
+};
+
 // whether a mat-vec node can use the fused MMVQ path
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
+
+// a q8_1 copy of src1 that the MMVQ MUL_MAT after node i can share (ggml_cuda_q8_1_share_begin), made ready to be
+// filled by the caller: returns its memory, or nullptr if no such MUL_MAT follows or a shared copy is in use
+void * ggml_cuda_q8_1_share_prefill(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, const ggml_tensor * src1);
 
 // try and fuse nodes starting at node i and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
