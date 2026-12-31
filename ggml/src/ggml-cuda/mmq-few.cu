@@ -1938,7 +1938,7 @@ static int2 mmq_few_hip_ncols_range(const ggml_type type, const int cc) {
     // On RDNA4 Q8_0 is also faster than MMVQ with 1 column, MMVQ stays there for its fusions.
     if (GGML_CUDA_CC_IS_RDNA4(cc)) { // tuned on the Radeon Pro R9700 (gfx1201)
         switch (type) {
-            case GGML_TYPE_Q8_0:   return make_int2(2, 16);
+            // no Q8_0: on the RX 9070 it made a Q8_0 DFlash2 drafter (blocks of 4 tokens) take 6 instead of 3 ms per draft
             case GGML_TYPE_Q4_K:   return make_int2(2, 16);
             case GGML_TYPE_Q5_K:   return make_int2(2, 16);
             case GGML_TYPE_Q6_K:   return make_int2(2, 16);
